@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 
-from training.utils import *
+from training.losses.appearance import positive_caps, cap_positive_logits
 from torch import nn
 
 
@@ -147,8 +147,18 @@ class DescriptorLoss(nn.Module):
     def __init__(self, inv_temp=20, dual_softmax_weight=5, heatmap_weight=1,
                  lambda_orphan=0.0, margin=0.1, beta=20.0, num_candidate_patches=8,
                  num_hard_patches=2, patch_size=8.0, min_patch_points=10,
-                 margin_confusion=0.1):
+                 margin_confusion=0.1, cap_mode="original", fixed_cap=0.85,
+                 cap_easy=0.95, cap_hard=0.75, cap_warmup_steps=0, cap_shuffle_seed=0):
         super().__init__()
+        if cap_mode not in {'original', 'fixed', 'shuffled'}:
+            raise ValueError('cap_mode must be original, fixed or shuffled')
+        if not (-1 <= cap_hard < cap_easy <= 1) or not -1 <= fixed_cap <= 1:
+            raise ValueError('caps must be cosine thresholds; hard < easy')
+        if inv_temp <= 0 or cap_warmup_steps < 0:
+            raise ValueError('inv_temp must be positive and warmup nonnegative')
+        self.cap_mode = cap_mode
+        self.fixed_cap, self.cap_easy, self.cap_hard = fixed_cap, cap_easy, cap_hard
+        self.cap_warmup_steps, self.cap_shuffle_seed = cap_warmup_steps, cap_shuffle_seed
         self.inv_temp = inv_temp
         self.dual_softmax_weight = dual_softmax_weight
         self.heatmap_weight = heatmap_weight
@@ -161,13 +171,57 @@ class DescriptorLoss(nn.Module):
         self.min_patch_points = min_patch_points
         self.margin_confusion = margin_confusion
     
-    def forward(self, m1, m2, h1, h2, pts1, pts2, return_metrics=False):
+    def forward(self, m1, m2, h1, h2, pts1, pts2, return_metrics=False, q=None, q_valid=None, step=0, shuffle_offset=0):
         if m1.size() != m2.size() or m1.dim() != 2:
             raise RuntimeError('Error: descriptor matrices must have matching 2D shapes')
         normalized_m1 = F.normalize(m1, dim=-1)
         normalized_m2 = F.normalize(m2, dim=-1)
         similarity = (normalized_m1 @ normalized_m2.t()) * self.inv_temp
-        loss_ds = dual_softmax_loss_from_similarity(similarity) * self.dual_softmax_weight
+        cap_metrics = {}
+        ds_similarity = similarity
+        if self.cap_mode != 'original':
+            caps = positive_caps(len(m1), similarity.device, self.cap_mode,
+                                 self.fixed_cap, self.cap_easy, self.cap_hard,
+                                 q, q_valid, self.cap_shuffle_seed + int(shuffle_offset))
+            progress = min(1.0, max(0.0, float(step) / self.cap_warmup_steps)) if self.cap_warmup_steps else 1.0
+            caps = 1.0 + progress * (caps - 1.0)
+            ds_similarity = cap_positive_logits(similarity, caps, self.inv_temp)
+            with torch.no_grad():
+                raw = similarity.detach().float() / self.inv_temp
+                pos = raw.diagonal()
+                cap_metrics = {'cap_mean': caps.mean(), 'cap_min': caps.min(),
+                               'cap_max': caps.max(), 'cap_active_fraction': (pos >= caps).float().mean(),
+                               'positive_cosine': pos.mean()}
+                if len(pos) > 1:
+                    ids = torch.arange(len(pos), device=raw.device)
+                    row_top = raw.topk(2, dim=1)
+                    col_top = raw.topk(2, dim=0)
+                    row = torch.where(row_top.indices[:, 0] == ids, row_top.values[:, 1], row_top.values[:, 0])
+                    col = torch.where(col_top.indices[0] == ids, col_top.values[1], col_top.values[0])
+                    cap_metrics.update(hard_negative_cosine=torch.maximum(row, col).mean(),
+                                       gap_row=(pos-row).mean(), gap_col=(pos-col).mean(),
+                                       gap_min=(pos-torch.maximum(row, col)).mean())
+                if q is not None:
+                    good = q_valid.bool() & torch.isfinite(q)
+                    cap_metrics['q_valid_fraction'] = good.float().mean()
+                    if good.any():
+                        values = q.detach()[good].float()
+                        cap_metrics['q_mean'] = values.mean()
+                        if len(pos) > 1:
+                            ids = torch.arange(len(pos), device=raw.device)
+                            mnn = (raw.argmax(1) == ids) & (raw.argmax(0) == ids)
+                            for group, lo, hi in [('low', 0., 1/3), ('mid', 1/3, 2/3), ('high', 2/3, 1.01)]:
+                                selected = good & (q >= lo) & (q < hi)
+                                cap_metrics[f'q_{group}_fraction'] = selected.float().mean()
+                                if selected.any():
+                                    cap_metrics[f'q_{group}_positive'] = pos[selected].mean()
+                                    cap_metrics[f'q_{group}_negative'] = torch.maximum(row, col)[selected].mean()
+                                    cap_metrics[f'q_{group}_gap'] = (pos-torch.maximum(row, col))[selected].mean()
+                                    cap_metrics[f'q_{group}_mnn_accuracy'] = mnn[selected].float().mean()
+                                    cap_metrics[f'q_{group}_cap_active'] = (pos[selected] >= caps[selected]).float().mean()
+                        for name, quantile in [('q_p10', 0.1), ('q_p50', 0.5), ('q_p90', 0.9)]:
+                            cap_metrics[name] = torch.quantile(values, quantile)
+        loss_ds = dual_softmax_loss_from_similarity(ds_similarity) * self.dual_softmax_weight
         dual_gradient_norm = similarity.new_zeros(())
         if torch.is_grad_enabled() and similarity.requires_grad:
             dual_gradient = torch.autograd.grad(
@@ -223,17 +277,22 @@ class DescriptorLoss(nn.Module):
             'orphan_similarity_grad_norm': orphan_gradient_norm.detach(),
             'dual_similarity_grad_norm': dual_gradient_norm.detach(),
         }
+        metrics.update(cap_metrics)
         if return_metrics:
             return loss_ds + self.lambda_orphan * orphan_loss, loss_h, acc_kp, metrics
         return loss_ds, loss_h, acc_kp
 
 
 def dual_softmax_loss_from_similarity(dist_mat):
-    P = dist_mat.softmax(dim=-2) * dist_mat.softmax(dim=-1)
-    pos_conf = P.diagonal()
+    # Same focal dual-softmax objective, evaluated in log space for AMP stability.
+    if dist_mat.numel() == 0:
+        return dist_mat.sum() * 0.0
+    log_conf = (F.log_softmax(dist_mat.float(), dim=-2).diagonal()
+                + F.log_softmax(dist_mat.float(), dim=-1).diagonal())
+    pos_conf = log_conf.exp()
     alpha = 0.25
     gamma = 2
-    return (-alpha * torch.pow(1 - pos_conf, gamma) * pos_conf.log()).mean()
+    return (-alpha * torch.pow(1 - pos_conf, gamma) * log_conf).mean()
 
 def dual_softmax_loss(X, Y, temp = 1, normalize = False):
     if X.size() != Y.size() or X.dim() != 2 or Y.dim() != 2:
