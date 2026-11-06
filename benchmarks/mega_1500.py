@@ -6,11 +6,12 @@ from PIL import Image
 import tqdm
 import cv2
 import argparse
-from src.RDD_helper import RDD_helper
-from src.RDD import build
 import matplotlib.pyplot as plt
 import matplotlib
 import os
+import hashlib
+from pathlib import Path
+from benchmarks.pose_diagnostics import pair_record, export_report
 from benchmarks.utils import pose_auc, angle_error_vec, angle_error_mat, symmetric_epipolar_distance, compute_symmetrical_epipolar_errors, compute_pose_error, compute_relative_pose, estimate_pose, dynamic_alpha
 
 def make_matching_figure(
@@ -66,8 +67,8 @@ def error_colormap(err, thr, alpha=1.0):
     return np.clip(
         np.stack([2-x*2, x*2, np.zeros_like(x), np.ones_like(x)*alpha], -1), 0, 1)
 
-def _make_evaluation_figure(img0, img1, kpts0, kpts1, epi_errs, e_t, e_R, alpha='dynamic', path=None):
-    conf_thr = 1e-4
+def _make_evaluation_figure(img0, img1, kpts0, kpts1, epi_errs, e_t, e_R, alpha='dynamic', path=None, epi_threshold=1e-4):
+    conf_thr = epi_threshold
     
     img0 = np.array(img0)
     img1 = np.array(img1)
@@ -118,8 +119,19 @@ class MegaDepthPoseMNNBenchmark:
         ]
         self.data_root = data_root
 
-    def benchmark(self, model_helper, model_name = None, scale_intrinsics = False, calibrated = True, plot_every_iter=1, plot=False, method='sparse', pose_estimator='opencv'):
+    def benchmark(self, model_helper, model_name = None, scale_intrinsics = False, calibrated = True, plot_every_iter=1, plot=False, method='sparse', pose_estimator='opencv', output_dir=None, epi_threshold=1e-4, eval_seed=None, metadata=None, max_pairs=None, matching_threshold=0.01):
         
+        if not np.isfinite(matching_threshold) or not 0 <= matching_threshold <= 1:
+            raise ValueError('matching_threshold must be within [0,1]')
+        if max_pairs is not None and max_pairs < 1:
+            raise ValueError('max_pairs must be positive')
+        if not calibrated:
+            raise ValueError('Only calibrated pose estimation is supported')
+        if epi_threshold <= 0 or not np.isfinite(epi_threshold):
+            raise ValueError('epi_threshold must be finite and positive')
+        if output_dir is not None:
+            Path(output_dir).mkdir(parents=True, exist_ok=False)
+        records = []
         with torch.no_grad():
             data_root = self.data_root
             tot_e_t, tot_e_R, tot_e_pose = [], [], []
@@ -135,6 +147,8 @@ class MegaDepthPoseMNNBenchmark:
                 im_paths = scene["image_paths"]
                 pair_inds = range(len(pairs))
                 for pairind in tqdm.tqdm(pair_inds):
+                    if max_pairs is not None and len(records) >= max_pairs:
+                        break
                     idx0, idx1 = pairs[pairind][0]
                     K0 = intrinsics[idx0].copy()
                     T0 = poses[idx0].copy()
@@ -149,15 +163,17 @@ class MegaDepthPoseMNNBenchmark:
                     
                     im_A = cv2.imread(im_A_path)
                     im_B = cv2.imread(im_B_path)
+                    if im_A is None or im_B is None:
+                        raise FileNotFoundError(f'Could not read image pair: {im_A_path}, {im_B_path}')
                 
                     if method == 'dense':
-                        kpts0, kpts1, conf = model_helper.match_dense(im_A, im_B, thr=0.01, resize=1600)
+                        kpts0, kpts1, conf = model_helper.match_dense(im_A, im_B, thr=matching_threshold, resize=1600)
                     elif method == 'lightglue':
-                        kpts0, kpts1, conf = model_helper.match_lg(im_A, im_B, thr=0.01, resize=1600)
+                        kpts0, kpts1, conf = model_helper.match_lg(im_A, im_B, thr=matching_threshold, resize=1600)
                     elif method == 'sparse':
-                        kpts0, kpts1, conf = model_helper.match(im_A, im_B, thr=0.01, resize=1600)
+                        kpts0, kpts1, conf = model_helper.match(im_A, im_B, thr=matching_threshold, resize=1600)
                     else:
-                        kpts0, kpts1, conf = model_helper.match_3rd_party(im_A, im_B, thr=0.01, resize=1600, model=method)
+                        kpts0, kpts1, conf = model_helper.match_3rd_party(im_A, im_B, thr=matching_threshold, resize=1600, model=method)
 
                     im_A = Image.open(im_A_path)
                     w0, h0 = im_A.size
@@ -173,7 +189,12 @@ class MegaDepthPoseMNNBenchmark:
                         K1[:2] = K1[:2] * scale1
                     
                         
-                    threshold = 0.5 
+                    threshold = 0.5
+                    if eval_seed is not None:
+                        key = f'{im_paths[idx0]}|{im_paths[idx1]}'
+                        pair_seed = (int(hashlib.sha256(key.encode()).hexdigest()[:8],16)+eval_seed) % (2**31-1)
+                        cv2.setRNGSeed(pair_seed)
+                    ret = None
                     if calibrated:
                         norm_threshold = threshold / (np.mean(np.abs(K0[:2, :2])) + np.mean(np.abs(K1[:2, :2])))
                         ret = estimate_pose(
@@ -185,28 +206,39 @@ class MegaDepthPoseMNNBenchmark:
                             conf=0.99999,
                             estimator=pose_estimator,
                         )
+                    # Evaluate all matches against GT, including failed pose estimates.
+                    epi_errs = compute_symmetrical_epipolar_errors(
+                        T0_to_1, kpts0, kpts1, K0, K1, device='cpu')
+                    mask = None
                     if ret is not None:
                         R_est, t_est, mask = ret
                         T0_to_1_est = np.concatenate((R_est, t_est), axis=-1)  #
                         T0_to_1 = np.concatenate((R, t[:,None]), axis=-1)
                         e_t, e_R = compute_pose_error(T0_to_1_est, R, t)
                         
-                        epi_errs = compute_symmetrical_epipolar_errors(T0_to_1, kpts0, kpts1, K0, K1)
                         if pairind % plot_every_iter == 0 and plot:
 
-                            if not os.path.exists(f'outputs/mega_1500/{model_name}_{method}_{pose_estimator}'):
-                                os.makedirs(f'outputs/mega_1500/{model_name}_{method}_{pose_estimator}')
-                            name = f'outputs/mega_1500/{model_name}_{method}_{pose_estimator}/{scene_name}_{pairind}.png'
-                            _make_evaluation_figure(im_A, im_B, kpts0, kpts1, epi_errs, e_t, e_R, path=name)
+                            plot_dir = Path(output_dir)/'plots' if output_dir is not None else Path(f'outputs/mega_1500/{model_name}_{method}_{pose_estimator}')
+                            plot_dir.mkdir(parents=True, exist_ok=True)
+                            name = str(plot_dir/f'{scene_name}_{pairind}.png')
+                            _make_evaluation_figure(im_A, im_B, kpts0, kpts1, epi_errs, e_t, e_R, path=name, epi_threshold=epi_threshold)
                         e_pose = max(e_t, e_R)
                     else:
                         e_t, e_R = np.inf, np.inf
                         e_pose = max(e_t, e_R)
                         
+                    record = pair_record(scene_name, pairind, im_paths[idx0], im_paths[idx1],
+                                         epi_errs.cpu().numpy(), mask, e_t, e_R, ret is not None,
+                                         epi_threshold=epi_threshold)
+                    records.append(record)
+                    # Nonfinite estimated errors count as failures, never dropped from AUC.
+                    e_t, e_R, e_pose = record['translation_error_deg'], record['rotation_error_deg'], record['pose_error_deg']
                     tot_e_t.append(e_t)
                     tot_e_R.append(e_R)
                     tot_e_pose.append(e_pose)
                     
+            if not records:
+                raise ValueError('No image pairs in benchmark indices')
             tot_e_pose = np.array(tot_e_pose)
             auc = pose_auc(tot_e_pose, thresholds)
             acc_5 = (tot_e_pose < 5).mean()
@@ -217,6 +249,17 @@ class MegaDepthPoseMNNBenchmark:
             map_10 = np.mean([acc_5, acc_10])
             map_20 = np.mean([acc_5, acc_10, acc_15, acc_20])
             print(f"{model_name} auc: {auc}")
+            if output_dir is not None:
+                report_metadata = dict(metadata or {})
+                report_metadata.update(data_root=str(data_root), scene_names=list(self.scene_names),
+                    method=method, pose_estimator=pose_estimator, eval_seed=eval_seed, max_pairs=max_pairs,
+                    epi_threshold=epi_threshold, matching_threshold=matching_threshold, resize=1600,
+                    scale_intrinsics=scale_intrinsics, calibrated=calibrated,
+                    pose_pixel_threshold=0.5, pose_confidence=0.99999,
+                    torch_version=torch.__version__, opencv_version=cv2.__version__,
+                    inlier_definition='mask returned by pose estimator; not GT geometric correctness',
+                    geometric_precision_definition='GT squared symmetric epipolar distance < epi_threshold')
+                export_report(output_dir, records, report_metadata)
             return {
                 "auc_5": auc[0],
                 "auc_10": auc[1],
@@ -242,10 +285,20 @@ def parse_arguments():
 
     parser.add_argument("--config", type=str, default=None, help="Path to the model config.")
     
-    return parser.parse_args()
+    parser.add_argument('--output-dir', type=Path, help='New directory for pair diagnostics and summaries; never overwritten.')
+    parser.add_argument('--epi-threshold', type=float, default=1e-4, help='GT squared symmetric epipolar distance threshold, not pixel units.')
+    parser.add_argument('--eval-seed', type=int, default=None, help='Optional per-pair OpenCV RNG seed; use the same value for A/B.')
+    args = parser.parse_args()
+    if args.output_dir is not None and args.output_dir.exists():
+        parser.error(f'Output already exists: {args.output_dir}; choose a new directory.')
+    if not np.isfinite(args.epi_threshold) or args.epi_threshold <= 0:
+        parser.error('--epi-threshold must be finite and positive')
+    return args
 
 if __name__ == "__main__":
-    args = parse_arguments()    
+    args = parse_arguments()
+    from src.RDD_helper import RDD_helper
+    from src.RDD import build
     if not os.path.exists('outputs'):
         os.makedirs('outputs')
 
@@ -260,6 +313,21 @@ if __name__ == "__main__":
     model_helper = RDD_helper(model)
     with torch.no_grad():
         method = args.method
-        out = benchmark.benchmark(model_helper, model_name='RDD', plot_every_iter=1, plot=args.plot, method=method, pose_estimator=args.pose_estimator)
-        with open(f'outputs/mega_1500/RDD_{method}_{args.pose_estimator}.txt', 'w') as f:
+        def file_hash(path):
+            h = hashlib.sha256()
+            with open(path, 'rb') as f:
+                for block in iter(lambda:f.read(1024*1024), b''):
+                    h.update(block)
+            return h.hexdigest()
+        metadata = dict(weights=str(args.weights), config=args.config, device=str(device),
+                        weights_sha256=file_hash(args.weights),
+                        indices_sha256={name:file_hash(Path(args.data_root)/name) for name in benchmark.scene_names},
+                        config_sha256=file_hash(args.config) if args.config else None,
+                        top_k=model.top_k, detection_threshold=model.detection_threshold)
+        out = benchmark.benchmark(model_helper, model_name='RDD', plot_every_iter=1,
+                                  plot=args.plot, method=method, pose_estimator=args.pose_estimator,
+                                  output_dir=args.output_dir, epi_threshold=args.epi_threshold,
+                                  eval_seed=args.eval_seed, metadata=metadata)
+        result_path = (args.output_dir/'result.txt') if args.output_dir else f'outputs/mega_1500/RDD_{method}_{args.pose_estimator}.txt'
+        with open(result_path, 'w') as f:
             f.write(str(out))
