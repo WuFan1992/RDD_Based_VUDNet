@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 
-from training.losses.appearance import positive_caps, cap_positive_logits
+from training.losses.appearance import flexible_positive_caps, positive_caps, cap_positive_logits
 from torch import nn
 
 
@@ -148,17 +148,22 @@ class DescriptorLoss(nn.Module):
                  lambda_orphan=0.0, margin=0.1, beta=20.0, num_candidate_patches=8,
                  num_hard_patches=2, patch_size=8.0, min_patch_points=10,
                  margin_confusion=0.1, cap_mode="original", fixed_cap=0.85,
-                 cap_easy=0.95, cap_hard=0.75, cap_warmup_steps=0, cap_shuffle_seed=0):
+                 cap_easy=0.95, cap_hard=0.75, cap_warmup_steps=0, cap_shuffle_seed=0,
+                 flex_margin=0.05, flex_cap_min=-1.0, flex_cap_max=1.0):
         super().__init__()
-        if cap_mode not in {'original', 'fixed', 'shuffled'}:
-            raise ValueError('cap_mode must be original, fixed or shuffled')
+        if cap_mode not in {'original', 'fixed', 'shuffled', 'flex_cross', 'flex_4way'}:
+            raise ValueError('cap_mode must be original, fixed, shuffled, flex_cross or flex_4way')
         if not (-1 <= cap_hard < cap_easy <= 1) or not -1 <= fixed_cap <= 1:
             raise ValueError('caps must be cosine thresholds; hard < easy')
+        if flex_margin < 0 or not (-1 <= flex_cap_min <= flex_cap_max <= 1):
+            raise ValueError('flex margin must be nonnegative and flex caps must be in [-1, 1]')
         if inv_temp <= 0 or cap_warmup_steps < 0:
             raise ValueError('inv_temp must be positive and warmup nonnegative')
         self.cap_mode = cap_mode
         self.fixed_cap, self.cap_easy, self.cap_hard = fixed_cap, cap_easy, cap_hard
         self.cap_warmup_steps, self.cap_shuffle_seed = cap_warmup_steps, cap_shuffle_seed
+        self.flex_margin = flex_margin
+        self.flex_cap_min, self.flex_cap_max = flex_cap_min, flex_cap_max
         self.inv_temp = inv_temp
         self.dual_softmax_weight = dual_softmax_weight
         self.heatmap_weight = heatmap_weight
@@ -180,55 +185,45 @@ class DescriptorLoss(nn.Module):
         cap_metrics = {}
         ds_similarity = similarity
         if self.cap_mode != 'original':
-            caps = positive_caps(len(m1), similarity.device, self.cap_mode,
-                                 self.fixed_cap, self.cap_easy, self.cap_hard,
-                                 q, q_valid, self.cap_shuffle_seed + int(shuffle_offset))
+            flex_details = None
+            if self.cap_mode in {'flex_cross', 'flex_4way'}:
+                caps, flex_details = flexible_positive_caps(
+                    normalized_m1, normalized_m2, self.cap_mode, self.flex_margin,
+                    self.flex_cap_min, self.flex_cap_max)
+            else:
+                caps = positive_caps(len(m1), similarity.device, self.cap_mode,
+                                     self.fixed_cap, self.cap_easy, self.cap_hard,
+                                     q, q_valid, self.cap_shuffle_seed + int(shuffle_offset))
             progress = min(1.0, max(0.0, float(step) / self.cap_warmup_steps)) if self.cap_warmup_steps else 1.0
             caps = 1.0 + progress * (caps - 1.0)
             ds_similarity = cap_positive_logits(similarity, caps, self.inv_temp)
             with torch.no_grad():
                 raw = similarity.detach().float() / self.inv_temp
                 pos = raw.diagonal()
-                cap_metrics = {'cap_mean': caps.mean(), 'cap_min': caps.min(),
-                               'cap_max': caps.max(), 'cap_active_fraction': (pos >= caps).float().mean(),
-                               'positive_cosine': pos.mean()}
+                # Keep only the metrics needed for the A/B/B-flex comparison.
+                # The detailed q/gap diagnostics were for the earlier
+                # appearance/shuffle experiment and made every run noisy.
+                cap_metrics = {
+                    'cap_mean': caps.mean(),
+                    'cap_active_fraction': (pos >= caps).float().mean(),
+                }
                 if len(pos) > 1:
                     ids = torch.arange(len(pos), device=raw.device)
                     row_top = raw.topk(2, dim=1)
                     col_top = raw.topk(2, dim=0)
                     row = torch.where(row_top.indices[:, 0] == ids, row_top.values[:, 1], row_top.values[:, 0])
                     col = torch.where(col_top.indices[0] == ids, col_top.values[1], col_top.values[0])
-                    cap_metrics.update(hard_negative_cosine=torch.maximum(row, col).mean(),
-                                       gap_row=(pos-row).mean(), gap_col=(pos-col).mean(),
-                                       gap_min=(pos-torch.maximum(row, col)).mean())
-                if q is not None:
-                    good = q_valid.bool() & torch.isfinite(q)
-                    cap_metrics['q_valid_fraction'] = good.float().mean()
-                    if good.any():
-                        values = q.detach()[good].float()
-                        cap_metrics['q_mean'] = values.mean()
-                        if len(pos) > 1:
-                            ids = torch.arange(len(pos), device=raw.device)
-                            mnn = (raw.argmax(1) == ids) & (raw.argmax(0) == ids)
-                            for group, lo, hi in [('low', 0., 1/3), ('mid', 1/3, 2/3), ('high', 2/3, 1.01)]:
-                                selected = good & (q >= lo) & (q < hi)
-                                cap_metrics[f'q_{group}_fraction'] = selected.float().mean()
-                                if selected.any():
-                                    cap_metrics[f'q_{group}_positive'] = pos[selected].mean()
-                                    cap_metrics[f'q_{group}_negative'] = torch.maximum(row, col)[selected].mean()
-                                    cap_metrics[f'q_{group}_gap'] = (pos-torch.maximum(row, col))[selected].mean()
-                                    cap_metrics[f'q_{group}_mnn_accuracy'] = mnn[selected].float().mean()
-                                    cap_metrics[f'q_{group}_cap_active'] = (pos[selected] >= caps[selected]).float().mean()
-                        for name, quantile in [('q_p10', 0.1), ('q_p50', 0.5), ('q_p90', 0.9)]:
-                            cap_metrics[name] = torch.quantile(values, quantile)
+                    cap_metrics['hard_negative_cosine'] = torch.maximum(row, col).mean()
+                if flex_details is not None:
+                    cap_metrics.update(
+                        flex_hard_negative=flex_details['hard_negative'].mean(),
+                    )
+                    if flex_details['same_a'] is not None:
+                        cap_metrics.update(
+                            flex_same_a_negative=flex_details['same_a'].mean(),
+                            flex_same_b_negative=flex_details['same_b'].mean(),
+                        )
         loss_ds = dual_softmax_loss_from_similarity(ds_similarity) * self.dual_softmax_weight
-        dual_gradient_norm = similarity.new_zeros(())
-        if torch.is_grad_enabled() and similarity.requires_grad:
-            dual_gradient = torch.autograd.grad(
-                loss_ds, similarity, retain_graph=True, allow_unused=True
-            )[0]
-            if dual_gradient is not None:
-                dual_gradient_norm = dual_gradient.detach().norm()
         if self.lambda_orphan > 0:
             candidate_patches = generate_candidate_patches(
                 pts2, self.num_candidate_patches, self.patch_size, self.min_patch_points
@@ -237,17 +232,9 @@ class DescriptorLoss(nn.Module):
                 similarity, candidate_patches, self.num_hard_patches, self.margin_confusion,
                 self.margin, self.beta, return_metrics=True, return_details=True
             )
-            orphan_gradient_norm = similarity.new_zeros(())
-            if torch.is_grad_enabled() and similarity.requires_grad and orphan_loss.requires_grad:
-                orphan_gradient = torch.autograd.grad(
-                    orphan_loss, similarity, retain_graph=True, allow_unused=True
-                )[0]
-                if orphan_gradient is not None:
-                    orphan_gradient_norm = orphan_gradient.detach().norm()
         else:
             orphan_loss = similarity.sum() * 0.0
             confusion = max_confusion = mean_positive = mean_orphan = ratio = similarity.new_zeros(())
-            orphan_gradient_norm = similarity.new_zeros(())
             orphan_details = {
                 'active_orphan_fraction': similarity.new_zeros(()),
                 'mean_positive_minus_orphan': similarity.new_zeros(()),
@@ -264,18 +251,8 @@ class DescriptorLoss(nn.Module):
         metrics = {
             'loss_dual_softmax': loss_ds.detach(),
             'loss_orphan': orphan_loss.detach(),
-            'loss_total': (loss_ds + loss_h + self.lambda_orphan * orphan_loss).detach(),
-            'mean_patch_confusion_score': confusion.detach(),
-            'max_patch_confusion_score': max_confusion.detach(),
-            'mean_positive_similarity': mean_positive.detach(),
-            'mean_orphan_similarity': mean_orphan.detach(),
-            'orphan_competition_ratio': ratio.detach(),
             'active_orphan_fraction': orphan_details['active_orphan_fraction'].detach(),
             'mean_positive_minus_orphan': orphan_details['mean_positive_minus_orphan'].detach(),
-            'valid_patch_count': orphan_details['valid_patch_count'].detach(),
-            'hard_patch_count': orphan_details['hard_patch_count'].detach(),
-            'orphan_similarity_grad_norm': orphan_gradient_norm.detach(),
-            'dual_similarity_grad_norm': dual_gradient_norm.detach(),
         }
         metrics.update(cap_metrics)
         if return_metrics:

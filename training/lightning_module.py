@@ -102,7 +102,8 @@ class RDDLightningModule(pl.LightningModule):
             inv_temp=20,
             **{key: descriptor_config[key] for key in (
                 'cap_mode', 'fixed_cap', 'cap_easy', 'cap_hard',
-                'cap_warmup_steps', 'cap_shuffle_seed') if key in descriptor_config},
+                'cap_warmup_steps', 'cap_shuffle_seed', 'flex_margin',
+                'flex_cap_min', 'flex_cap_max') if key in descriptor_config},
             lambda_orphan=descriptor_config.get("lambda_orphan", 0.0),
             margin=descriptor_config.get("orphan_margin", 0.1),
             beta=descriptor_config.get("orphan_beta", 20.0),
