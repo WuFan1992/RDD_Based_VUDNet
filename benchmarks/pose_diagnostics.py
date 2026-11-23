@@ -2,14 +2,71 @@
 import csv
 import hashlib
 import json
+import cv2
 from pathlib import Path
 
 import numpy as np
 from benchmarks.utils import pose_auc
 
 
+def _coverage(points, image_size, grid_size):
+    """Return threshold-free spatial-coverage summaries for one image.
+
+    Grid occupancy measures support across the image, normalized hull area
+    measures spatial extent, and the covariance eigenvalue ratio detects
+    near-collinear point layouts that are weak for relative-pose estimation.
+    """
+    empty = dict(grid_cells=0, grid_occupancy=0., hull_area=0., spread_ratio=0.)
+    if points is None or image_size is None:
+        return empty
+    width, height = map(float, image_size)
+    if width <= 0 or height <= 0:
+        raise ValueError('image_size must contain positive width and height')
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    valid = (np.isfinite(points).all(axis=1) & (points[:, 0] >= 0) &
+             (points[:, 0] <= width) & (points[:, 1] >= 0) & (points[:, 1] <= height))
+    points = points[valid]
+    if not len(points):
+        return empty
+
+    normalized = points / np.array([width, height], dtype=np.float64)
+    cells = np.floor(normalized * grid_size).astype(np.int64)
+    cells = np.clip(cells, 0, grid_size - 1)
+    grid_cells = int(len(np.unique(cells, axis=0)))
+
+    hull_area = 0.
+    if len(normalized) >= 3:
+        hull = cv2.convexHull(normalized.astype(np.float32))
+        hull_area = float(np.clip(abs(cv2.contourArea(hull)), 0., 1.))
+
+    spread_ratio = 0.
+    if len(normalized) >= 2:
+        centered = normalized - normalized.mean(axis=0, keepdims=True)
+        covariance = centered.T @ centered / len(normalized)
+        eigenvalues = np.linalg.eigvalsh(covariance)
+        if eigenvalues[-1] > 1e-12:
+            spread_ratio = float(np.clip(eigenvalues[0] / eigenvalues[-1], 0., 1.))
+    return dict(grid_cells=grid_cells, grid_occupancy=grid_cells / float(grid_size ** 2),
+                hull_area=hull_area, spread_ratio=spread_ratio)
+
+
+def _coverage_fields(prefix, points0, points1, image_size0, image_size1, grid_size):
+    first = _coverage(points0, image_size0, grid_size)
+    second = _coverage(points1, image_size1, grid_size)
+    fields = {}
+    for name in ('grid_cells', 'grid_occupancy', 'hull_area', 'spread_ratio'):
+        fields[f'{prefix}_{name}0'] = first[name]
+        fields[f'{prefix}_{name}1'] = second[name]
+        fields[f'{prefix}_{name}_mean'] = (first[name] + second[name]) / 2
+    return fields
+
+
 def pair_record(scene, pair_index, image0, image1, epi_errors, inlier_mask,
-                translation_error, rotation_error, returned_pose, epi_threshold=1e-4):
+                translation_error, rotation_error, returned_pose, epi_threshold=1e-4,
+                points0=None, points1=None, image_size0=None, image_size1=None,
+                coverage_grid_size=8):
+    if coverage_grid_size < 1:
+        raise ValueError('coverage_grid_size must be positive')
     errors = np.asarray(epi_errors).reshape(-1)
     n = len(errors)
     correct = int((np.isfinite(errors) & (errors < epi_threshold)).sum())
@@ -24,7 +81,15 @@ def pair_record(scene, pair_index, image0, image1, epi_errors, inlier_mask,
         inliers = 0
     reason = '' if success else ('insufficient_matches' if n < 5 else
                                 'estimator_returned_none' if not returned_pose else 'nonfinite_pose_error')
-    return dict(pair_id=hashlib.sha256(f'{image0}|{image1}'.encode()).hexdigest()[:20],
+    if (points0 is None) != (points1 is None):
+        raise ValueError('points0 and points1 must be provided together')
+    points0 = None if points0 is None else np.asarray(points0).reshape(-1, 2)
+    points1 = None if points1 is None else np.asarray(points1).reshape(-1, 2)
+    if points0 is not None and (len(points0) != n or len(points1) != n):
+        raise ValueError('point counts must match the number of match errors')
+    inlier_points0 = points0[mask] if returned_pose and points0 is not None else None
+    inlier_points1 = points1[mask] if returned_pose and points1 is not None else None
+    result = dict(pair_id=hashlib.sha256(f'{image0}|{image1}'.encode()).hexdigest()[:20],
                 scene=scene, pair_index=int(pair_index), image0=str(image0), image1=str(image1),
                 num_matches=n, num_geometrically_correct=correct,
                 matching_precision=correct/n if n else 0., num_inliers=inliers,
@@ -32,6 +97,10 @@ def pair_record(scene, pair_index, image0, image1, epi_errors, inlier_mask,
                 failure_reason=reason, rotation_error_deg=float(rotation_error) if success else float('inf'),
                 translation_error_deg=float(translation_error) if success else float('inf'),
                 pose_error_deg=float(max(translation_error, rotation_error)) if success else float('inf'))
+    result.update(_coverage_fields('match', points0, points1, image_size0, image_size1, coverage_grid_size))
+    result.update(_coverage_fields('inlier', inlier_points0, inlier_points1,
+                                   image_size0, image_size1, coverage_grid_size))
+    return result
 
 
 def summarize_pairs(rows):
@@ -57,6 +126,12 @@ def summarize_pairs(rows):
                 pose_error_success_mean_deg=float(finite.mean()) if len(finite) else None,
                 pose_error_success_median_deg=float(np.median(finite)) if len(finite) else None,
                 pose_error_over_20_rate=float((errors>20).mean()),
+                mean_match_grid_occupancy=float(np.mean([r['match_grid_occupancy_mean'] for r in rows])),
+                mean_match_hull_area=float(np.mean([r['match_hull_area_mean'] for r in rows])),
+                mean_match_spread_ratio=float(np.mean([r['match_spread_ratio_mean'] for r in rows])),
+                mean_inlier_grid_occupancy=float(np.mean([r['inlier_grid_occupancy_mean'] for r in rows])),
+                mean_inlier_hull_area=float(np.mean([r['inlier_hull_area_mean'] for r in rows])),
+                mean_inlier_spread_ratio=float(np.mean([r['inlier_spread_ratio_mean'] for r in rows])),
                 auc_5=float(auc[0]), auc_10=float(auc[1]), auc_20=float(auc[2]))
 
 

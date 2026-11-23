@@ -13,3 +13,8 @@ data/*
 ckpt_descriptor/*
 datasets/*
 third_party/*
+checkpoints/*
+log/*
+reference/*
+results/*
+tests/*

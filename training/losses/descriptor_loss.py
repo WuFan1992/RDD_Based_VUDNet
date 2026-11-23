@@ -149,7 +149,8 @@ class DescriptorLoss(nn.Module):
                  num_hard_patches=2, patch_size=8.0, min_patch_points=10,
                  margin_confusion=0.1, cap_mode="original", fixed_cap=0.85,
                  cap_easy=0.95, cap_hard=0.75, cap_warmup_steps=0, cap_shuffle_seed=0,
-                 flex_margin=0.05, flex_cap_min=-1.0, flex_cap_max=1.0):
+                 flex_margin=0.05, flex_cap_min=-1.0, flex_cap_max=1.0,
+                 focal_gradient_mode="coupled"):
         super().__init__()
         if cap_mode not in {'original', 'fixed', 'shuffled', 'flex_cross', 'flex_4way'}:
             raise ValueError('cap_mode must be original, fixed, shuffled, flex_cross or flex_4way')
@@ -157,6 +158,8 @@ class DescriptorLoss(nn.Module):
             raise ValueError('caps must be cosine thresholds; hard < easy')
         if flex_margin < 0 or not (-1 <= flex_cap_min <= flex_cap_max <= 1):
             raise ValueError('flex margin must be nonnegative and flex caps must be in [-1, 1]')
+        if focal_gradient_mode not in {'coupled', 'conserved'}:
+            raise ValueError('focal_gradient_mode must be coupled or conserved')
         if inv_temp <= 0 or cap_warmup_steps < 0:
             raise ValueError('inv_temp must be positive and warmup nonnegative')
         self.cap_mode = cap_mode
@@ -164,6 +167,7 @@ class DescriptorLoss(nn.Module):
         self.cap_warmup_steps, self.cap_shuffle_seed = cap_warmup_steps, cap_shuffle_seed
         self.flex_margin = flex_margin
         self.flex_cap_min, self.flex_cap_max = flex_cap_min, flex_cap_max
+        self.focal_gradient_mode = focal_gradient_mode
         self.inv_temp = inv_temp
         self.dual_softmax_weight = dual_softmax_weight
         self.heatmap_weight = heatmap_weight
@@ -184,6 +188,7 @@ class DescriptorLoss(nn.Module):
         similarity = (normalized_m1 @ normalized_m2.t()) * self.inv_temp
         cap_metrics = {}
         ds_similarity = similarity
+        cap_active = torch.zeros(len(m1), dtype=torch.bool, device=similarity.device)
         if self.cap_mode != 'original':
             flex_details = None
             if self.cap_mode in {'flex_cross', 'flex_4way'}:
@@ -200,12 +205,13 @@ class DescriptorLoss(nn.Module):
             with torch.no_grad():
                 raw = similarity.detach().float() / self.inv_temp
                 pos = raw.diagonal()
+                cap_active = pos >= caps
                 # Keep only the metrics needed for the A/B/B-flex comparison.
                 # The detailed q/gap diagnostics were for the earlier
                 # appearance/shuffle experiment and made every run noisy.
                 cap_metrics = {
                     'cap_mean': caps.mean(),
-                    'cap_active_fraction': (pos >= caps).float().mean(),
+                    'cap_active_fraction': cap_active.float().mean(),
                 }
                 if len(pos) > 1:
                     ids = torch.arange(len(pos), device=raw.device)
@@ -223,7 +229,14 @@ class DescriptorLoss(nn.Module):
                             flex_same_a_negative=flex_details['same_a'].mean(),
                             flex_same_b_negative=flex_details['same_b'].mean(),
                         )
-        loss_ds = dual_softmax_loss_from_similarity(ds_similarity) * self.dual_softmax_weight
+        if self.focal_gradient_mode == 'conserved':
+            loss_base, conserved_metrics = conserved_focal_dual_softmax_loss(
+                ds_similarity, cap_active=cap_active, return_metrics=True
+            )
+            cap_metrics.update(conserved_metrics)
+        else:
+            loss_base = dual_softmax_loss_from_similarity(ds_similarity)
+        loss_ds = loss_base * self.dual_softmax_weight
         if self.lambda_orphan > 0:
             candidate_patches = generate_candidate_patches(
                 pts2, self.num_candidate_patches, self.patch_size, self.min_patch_points
@@ -270,6 +283,74 @@ def dual_softmax_loss_from_similarity(dist_mat):
     alpha = 0.25
     gamma = 2
     return (-alpha * torch.pow(1 - pos_conf, gamma) * log_conf).mean()
+
+
+def _gradient_scale(values, scale):
+    """Keep ``values`` in the forward pass and multiply only its gradient."""
+    return values.detach() + scale.detach().to(values) * (values - values.detach())
+
+
+def conserved_focal_dual_softmax_loss(dist_mat, cap_active=None, return_metrics=False):
+    """Dual-Softmax with focal-gated positive/negative gradient conservation.
+
+    The forward value is exactly the existing focal Dual-Softmax loss.  In its
+    backward pass, each row and column of the underlying CE has its positive
+    logit gradient multiplied by ``eta=(1-p)^gamma`` and every negative logit
+    gradient multiplied by ``2-eta``.  Their L1 gradient mass therefore equals
+    that of the unmodulated CE.  A cap-active pair forces ``eta=0``: it receives
+    no direct positive attraction and its negative competitors receive twice
+    the base CE gradient in that direction.
+    """
+    if dist_mat.numel() == 0:
+        zero = dist_mat.sum() * 0.0
+        metrics = {
+            'conserved_focal_gate_mean': zero.detach(),
+            'positive_gradient_scale_mean': zero.detach(),
+            'negative_gradient_scale_mean': zero.detach(),
+        }
+        return (zero, metrics) if return_metrics else zero
+    if dist_mat.ndim != 2 or dist_mat.shape[0] != dist_mat.shape[1]:
+        raise ValueError('Dual-Softmax similarity must be square')
+
+    # Existing focal confidence, evaluated in float32 as in the baseline loss.
+    logits = dist_mat.float()
+    log_row = F.log_softmax(logits, dim=-1).diagonal()
+    log_col = F.log_softmax(logits, dim=-2).diagonal()
+    positive_confidence = (log_row + log_col).exp()
+    focal_gate = torch.pow((1 - positive_confidence).clamp_min(0), 2).detach()
+    if cap_active is None:
+        cap_active = torch.zeros_like(focal_gate, dtype=torch.bool)
+    cap_active = cap_active.to(device=logits.device, dtype=torch.bool)
+    if cap_active.shape != focal_gate.shape:
+        raise ValueError('cap_active must contain one flag per GT pair')
+    positive_scale = torch.where(cap_active, torch.zeros_like(focal_gate), focal_gate)
+    negative_scale = 2.0 - positive_scale
+
+    count = logits.shape[0]
+    # Row CE: i is positive at (i, i); all entries (i, j!=i) are negatives.
+    row_scale = negative_scale[:, None].expand(count, count).clone()
+    row_scale.diagonal().copy_(positive_scale)
+    # Column CE: i is positive at (i, i); all entries (j!=i, i) are negatives.
+    col_scale = negative_scale[None, :].expand(count, count).clone()
+    col_scale.diagonal().copy_(positive_scale)
+    row_logits = _gradient_scale(logits, row_scale)
+    col_logits = _gradient_scale(logits, col_scale)
+    alpha = 0.25
+    surrogate = -alpha * (
+        F.log_softmax(row_logits, dim=-1).diagonal()
+        + F.log_softmax(col_logits, dim=-2).diagonal()
+    ).mean()
+
+    # Preserve the focal loss value for comparable logging/checkpoints, while
+    # taking gradients only from the conserved directional surrogate.
+    focal_value = dual_softmax_loss_from_similarity(logits)
+    loss = focal_value.detach() + surrogate - surrogate.detach()
+    metrics = {
+        'conserved_focal_gate_mean': focal_gate.mean(),
+        'positive_gradient_scale_mean': positive_scale.mean(),
+        'negative_gradient_scale_mean': negative_scale.mean(),
+    }
+    return (loss, metrics) if return_metrics else loss
 
 def dual_softmax_loss(X, Y, temp = 1, normalize = False):
     if X.size() != Y.size() or X.dim() != 2 or Y.dim() != 2:

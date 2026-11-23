@@ -119,7 +119,7 @@ class MegaDepthPoseMNNBenchmark:
         ]
         self.data_root = data_root
 
-    def benchmark(self, model_helper, model_name = None, scale_intrinsics = False, calibrated = True, plot_every_iter=1, plot=False, method='sparse', pose_estimator='opencv', output_dir=None, epi_threshold=1e-4, eval_seed=None, metadata=None, max_pairs=None, matching_threshold=0.01):
+    def benchmark(self, model_helper, model_name = None, scale_intrinsics = False, calibrated = True, plot_every_iter=1, plot=False, method='sparse', pose_estimator='opencv', output_dir=None, epi_threshold=1e-4, eval_seed=None, metadata=None, max_pairs=None, matching_threshold=0.01, coverage_grid_size=8):
         
         if not np.isfinite(matching_threshold) or not 0 <= matching_threshold <= 1:
             raise ValueError('matching_threshold must be within [0,1]')
@@ -129,6 +129,8 @@ class MegaDepthPoseMNNBenchmark:
             raise ValueError('Only calibrated pose estimation is supported')
         if epi_threshold <= 0 or not np.isfinite(epi_threshold):
             raise ValueError('epi_threshold must be finite and positive')
+        if coverage_grid_size < 1:
+            raise ValueError('coverage_grid_size must be positive')
         if output_dir is not None:
             Path(output_dir).mkdir(parents=True, exist_ok=False)
         records = []
@@ -179,6 +181,7 @@ class MegaDepthPoseMNNBenchmark:
                     w0, h0 = im_A.size
                     im_B = Image.open(im_B_path)
                     w1, h1 = im_B.size
+                    coverage_size0, coverage_size1 = (w0, h0), (w1, h1)
                     if scale_intrinsics:
                         scale0 = 840 / max(w0, h0)
                         scale1 = 840 / max(w1, h1)
@@ -229,7 +232,9 @@ class MegaDepthPoseMNNBenchmark:
                         
                     record = pair_record(scene_name, pairind, im_paths[idx0], im_paths[idx1],
                                          epi_errs.cpu().numpy(), mask, e_t, e_R, ret is not None,
-                                         epi_threshold=epi_threshold)
+                                         epi_threshold=epi_threshold, points0=kpts0, points1=kpts1,
+                                         image_size0=coverage_size0, image_size1=coverage_size1,
+                                         coverage_grid_size=coverage_grid_size)
                     records.append(record)
                     # Nonfinite estimated errors count as failures, never dropped from AUC.
                     e_t, e_R, e_pose = record['translation_error_deg'], record['rotation_error_deg'], record['pose_error_deg']
@@ -258,7 +263,8 @@ class MegaDepthPoseMNNBenchmark:
                     pose_pixel_threshold=0.5, pose_confidence=0.99999,
                     torch_version=torch.__version__, opencv_version=cv2.__version__,
                     inlier_definition='mask returned by pose estimator; not GT geometric correctness',
-                    geometric_precision_definition='GT squared symmetric epipolar distance < epi_threshold')
+                    geometric_precision_definition='GT squared symmetric epipolar distance < epi_threshold',
+                    coverage_grid_size=coverage_grid_size)
                 export_report(output_dir, records, report_metadata)
             return {
                 "auc_5": auc[0],
@@ -288,11 +294,15 @@ def parse_arguments():
     parser.add_argument('--output-dir', type=Path, help='New directory for pair diagnostics and summaries; never overwritten.')
     parser.add_argument('--epi-threshold', type=float, default=1e-4, help='GT squared symmetric epipolar distance threshold, not pixel units.')
     parser.add_argument('--eval-seed', type=int, default=None, help='Optional per-pair OpenCV RNG seed; use the same value for A/B.')
+    parser.add_argument('--coverage-grid-size', type=int, default=8,
+                        help='Grid size for match/inlier spatial-coverage diagnostics.')
     args = parser.parse_args()
     if args.output_dir is not None and args.output_dir.exists():
         parser.error(f'Output already exists: {args.output_dir}; choose a new directory.')
     if not np.isfinite(args.epi_threshold) or args.epi_threshold <= 0:
         parser.error('--epi-threshold must be finite and positive')
+    if args.coverage_grid_size < 1:
+        parser.error('--coverage-grid-size must be positive')
     return args
 
 if __name__ == "__main__":
@@ -327,7 +337,8 @@ if __name__ == "__main__":
         out = benchmark.benchmark(model_helper, model_name='RDD', plot_every_iter=1,
                                   plot=args.plot, method=method, pose_estimator=args.pose_estimator,
                                   output_dir=args.output_dir, epi_threshold=args.epi_threshold,
-                                  eval_seed=args.eval_seed, metadata=metadata)
+                                  eval_seed=args.eval_seed, metadata=metadata,
+                                  coverage_grid_size=args.coverage_grid_size)
         result_path = (args.output_dir/'result.txt') if args.output_dir else f'outputs/mega_1500/RDD_{method}_{args.pose_estimator}.txt'
         with open(result_path, 'w') as f:
             f.write(str(out))
