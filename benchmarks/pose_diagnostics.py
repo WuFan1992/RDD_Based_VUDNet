@@ -137,17 +137,60 @@ def summarize_pairs(rows):
 
 def export_report(output_dir, rows, metadata):
     output_dir = Path(output_dir)
-    with (output_dir/'pairs.csv').open('w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+    fieldnames = list(rows[0])
+
+    def write_pair_csv(path, selected_rows):
+        with path.open('w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(selected_rows)
+
+    def json_rows(selected_rows):
+        # Strict JSON: failed errors are null; CSV keeps inf and explicit
+        # success/failure fields so failures remain visible in both formats.
+        return [{k: None if isinstance(v, float) and not np.isfinite(v) else v
+                 for k, v in row.items()} for row in selected_rows]
+
+    write_pair_csv(output_dir/'pairs.csv', rows)
+    (output_dir/'pairs.json').write_text(
+        json.dumps(json_rows(rows), indent=2, allow_nan=False), encoding='utf-8')
+
+    over_20_rows = [row for row in rows if row['pose_error_deg'] > 20.0]
+    write_pair_csv(output_dir/'over_20_pairs.csv', over_20_rows)
+    (output_dir/'over_20_pairs.json').write_text(
+        json.dumps(json_rows(over_20_rows), indent=2, allow_nan=False), encoding='utf-8')
+
+    overall = summarize_pairs(rows)
+    groups = {scene: summarize_pairs([r for r in rows if r['scene'] == scene])
+              for scene in sorted({r['scene'] for r in rows})}
+    summary = dict(overall=overall, groups=groups)
+    (output_dir/'summary.json').write_text(
+        json.dumps(summary, indent=2, allow_nan=False), encoding='utf-8')
+
+    # A flat CSV is convenient for directly comparing B, D, and Ours in a
+    # spreadsheet without hand-parsing nested JSON.  failure_counts remains a
+    # JSON string because it is the only nested summary field.
+    summary_rows = []
+    for scope, name, stats in [('overall', 'all', overall),
+                               *[('scene', scene, stats) for scene, stats in groups.items()]]:
+        flat = {'scope': scope, 'name': name}
+        flat.update({key: json.dumps(value, sort_keys=True) if isinstance(value, dict) else value
+                     for key, value in stats.items()})
+        summary_rows.append(flat)
+    with (output_dir/'summary.csv').open('w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=list(summary_rows[0]))
         writer.writeheader()
-        writer.writerows(rows)
-    # Strict JSON: failed errors are null; CSV keeps inf and success/failure fields.
-    serial = [{k: None if isinstance(v, float) and not np.isfinite(v) else v
-               for k,v in row.items()} for row in rows]
-    (output_dir/'pairs.json').write_text(json.dumps(serial, indent=2, allow_nan=False), encoding='utf-8')
-    summary = dict(overall=summarize_pairs(rows),
-                   groups={scene:summarize_pairs([r for r in rows if r['scene']==scene])
-                           for scene in sorted({r['scene'] for r in rows})})
-    (output_dir/'summary.json').write_text(json.dumps(summary, indent=2, allow_nan=False), encoding='utf-8')
+        writer.writerows(summary_rows)
+
+    # Failed pose estimates have infinite error and intentionally belong in the
+    # >20 degree subset, because they are part of the pose-error long tail.
+    over_20_summary = dict(
+        threshold_deg=20.0,
+        num_pairs_over_20=len(over_20_rows),
+        fraction_of_all_pairs=len(over_20_rows) / len(rows),
+        statistics=summarize_pairs(over_20_rows) if over_20_rows else None,
+    )
+    (output_dir/'over_20_summary.json').write_text(
+        json.dumps(over_20_summary, indent=2, allow_nan=False), encoding='utf-8')
     (output_dir/'manifest.json').write_text(json.dumps(metadata, indent=2, allow_nan=False), encoding='utf-8')
     return summary
