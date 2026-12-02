@@ -17,7 +17,6 @@ from src.RDD_helper import RDD_helper
 from src.dataset import warper
 from training.losses.detector_loss import DetectorLoss, compute_correspondence
 from training.losses.descriptor_loss import DescriptorLoss
-from training.losses.appearance import aligned_patch_q
 from training.utils import check_accuracy, compute_symmetrical_epipolar_errors, aggregate_metrics, compute_pose_errors
 from training.plotting import (
     make_matching_figures,
@@ -101,11 +100,12 @@ class RDDLightningModule(pl.LightningModule):
         self.descriptor_loss = DescriptorLoss(
             inv_temp=20,
             **{key: descriptor_config[key] for key in (
-                'cap_mode', 'fixed_cap', 'cap_easy', 'cap_hard',
-                'cap_warmup_steps', 'cap_shuffle_seed', 'flex_margin',
-                'flex_cap_min', 'flex_cap_max', 'focal_gradient_mode',
-                'spatial_confidence_dispersion_weight',
-                'spatial_confidence_grid_size') if key in descriptor_config},
+                'descriptor_loss_mode', 'descriptor_loss_weight',
+                'positive_cap_enabled', 'positive_cap',
+                'negative_gradient_gate_enabled',
+                'negative_gradient_floor',
+                'negative_gradient_redistribution_enabled',
+                'negative_gradient_redistribution_max_scale') if key in descriptor_config},
             lambda_orphan=descriptor_config.get("lambda_orphan", 0.0),
             margin=descriptor_config.get("orphan_margin", 0.1),
             beta=descriptor_config.get("orphan_beta", 20.0),
@@ -199,23 +199,8 @@ class RDDLightningModule(pl.LightningModule):
             m1 = feats0[idx, :, pts1[:, 1], pts1[:, 0]].permute(1, 0)
             m2 = feats1[idx, :, pts2[:, 1], pts2[:, 0]].permute(1, 0)
 
-            q = q_valid = None
-            if self.descriptor_loss.cap_mode == 'shuffled':
-                cfg = self.hparams.model_config.get('descriptor', {})
-                params = {k: v[idx] for k, v in batch['warp01_params'].items()}
-                stride = getattr(self.model, 'stride', 4)
-                with torch.autocast(device_type=m1.device.type, enabled=False):
-                    q, q_valid = aligned_patch_q(
-                        batch['image0'][idx], batch['image1'][idx],
-                        positives[:, :2] * stride, params,
-                        radius=cfg.get('appearance_radius', 4),
-                        min_fraction=cfg.get('appearance_min_fraction', 0.6),
-                        min_variance=cfg.get('appearance_min_variance', 1e-4))
             loss_ds, loss_h, acc_kp, orphan_metrics = self.descriptor_loss(
-                m1, m2, h1, h2, pts1, pts2, return_metrics=True,
-                q=q, q_valid=q_valid, step=self.global_step,
-                shuffle_offset=((self.current_epoch * 1000000007 + self.global_step)
-                                * 1009 + self.global_rank * 97 + idx)
+                m1, m2, h1, h2, pts1, pts2, return_metrics=True
             )
             loss_items.append(loss_ds + loss_h)
             for metric_name, metric_value in orphan_metrics.items():

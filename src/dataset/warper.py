@@ -1,5 +1,10 @@
 import torch
-from kornia.geometry import create_meshgrid
+try:
+    # Kornia >= 0.8 exposes this helper from utils; older releases exported it
+    # from geometry.  Supporting both keeps the training entry point usable.
+    from kornia.utils import create_meshgrid
+except ImportError:  # pragma: no cover - compatibility with older environments
+    from kornia.geometry import create_meshgrid
 import matplotlib.pyplot as plt
 import pdb
 from .utils import warp
