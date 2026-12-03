@@ -14,6 +14,12 @@ from pathlib import Path
 from benchmarks.pose_diagnostics import pair_record, export_report
 from benchmarks.utils import pose_auc, angle_error_vec, angle_error_mat, symmetric_epipolar_distance, compute_symmetrical_epipolar_errors, compute_pose_error, compute_relative_pose, estimate_pose, dynamic_alpha
 
+
+"""
+python -m benchmarks.mega_1500   --data_root datasets/megadepth_test_1500   --weights checkpoints/rdd-epoch=19-auc@10=0.548.ckpt  --config descriptor_c_positive_cap_negative_redistribution.yaml   --method sparse   --pose_estimator opencv   --eval-seed 0   --epi-threshold 1e-4   --coverage-grid-size 8   --output-dir results/cap_circle_pose/seed0/CR_2.0 
+"""
+
+
 def make_matching_figure(
         img0, img1, mkpts0, mkpts1, color,
         kpts0=None, kpts1=None, text=[], dpi=75, path=None):

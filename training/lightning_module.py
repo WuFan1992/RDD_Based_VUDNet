@@ -105,7 +105,12 @@ class RDDLightningModule(pl.LightningModule):
                 'negative_gradient_gate_enabled',
                 'negative_gradient_floor',
                 'negative_gradient_redistribution_enabled',
-                'negative_gradient_redistribution_max_scale') if key in descriptor_config},
+                'negative_gradient_redistribution_max_scale',
+                'geo_negative_redistribution_enabled',
+                'geo_negative_damping',
+                'geo_negative_priority_min',
+                'geo_negative_priority_max',
+                'geo_desc_enabled', 'geo_desc_weight', 'geo_desc_damping') if key in descriptor_config},
             lambda_orphan=descriptor_config.get("lambda_orphan", 0.0),
             margin=descriptor_config.get("orphan_margin", 0.1),
             beta=descriptor_config.get("orphan_beta", 20.0),
@@ -118,6 +123,27 @@ class RDDLightningModule(pl.LightningModule):
         self.warper = warper if stage == "descriptor" or self.joint_training else None
         self.validation_helper: Optional[RDD_helper] = None
         self.n_vals_plot = 32
+
+    def _current_geo_desc_weight(self) -> float:
+        """Keep D inactive early, then linearly ramp it to its configured value."""
+        if self.descriptor_loss is None or not self.descriptor_loss.geo_desc_enabled:
+            return 0.0
+        maximum = self.descriptor_loss.geo_desc_weight
+        if maximum == 0:
+            return 0.0
+        config = self.hparams.model_config.get('descriptor', {})
+        zero_fraction = float(config.get('geo_desc_zero_fraction', 0.0))
+        ramp_fraction = float(config.get('geo_desc_ramp_fraction', 0.0))
+        if not 0 <= zero_fraction < 1 or not 0 <= ramp_fraction < 1:
+            raise ValueError('geo-desc warm-up fractions must lie in [0, 1)')
+        total_steps = int(self.trainer.estimated_stepping_batches)
+        if total_steps <= 0:
+            return float(maximum)
+        zero_steps = int(total_steps * zero_fraction)
+        ramp_steps = max(1, int(total_steps * ramp_fraction))
+        if self.global_step < zero_steps:
+            return 0.0
+        return float(maximum) * min(1.0, (self.global_step - zero_steps) / ramp_steps)
 
     # Lightning hooks ---------------------------------------------------------------
     def configure_optimizers(self):
@@ -198,9 +224,21 @@ class RDDLightningModule(pl.LightningModule):
 
             m1 = feats0[idx, :, pts1[:, 1], pts1[:, 0]].permute(1, 0)
             m2 = feats1[idx, :, pts2[:, 1], pts2[:, 0]].permute(1, 0)
+            geometry = {
+                'intrinsics0': batch['warp01_params']['intrinsics0'][idx],
+                'intrinsics1': batch['warp01_params']['intrinsics1'][idx],
+                'pose01': batch['warp01_params']['pose01'][idx],
+                # Bboxes are (row, column) crop origins.  Descriptor points
+                # are crop-local feature-map coordinates and must be mapped
+                # back to the camera frame before forming D/E Jacobians.
+                'bbox0': batch['warp01_params']['bbox0'][idx],
+                'bbox1': batch['warp01_params']['bbox1'][idx],
+                'point_stride': getattr(self.model, 'stride', 4),
+            }
 
             loss_ds, loss_h, acc_kp, orphan_metrics = self.descriptor_loss(
-                m1, m2, h1, h2, pts1, pts2, return_metrics=True
+                m1, m2, h1, h2, pts1, pts2, return_metrics=True,
+                geometry=geometry, geo_desc_weight=self._current_geo_desc_weight(),
             )
             loss_items.append(loss_ds + loss_h)
             for metric_name, metric_value in orphan_metrics.items():
