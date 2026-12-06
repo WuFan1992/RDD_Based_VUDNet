@@ -110,7 +110,14 @@ class RDDLightningModule(pl.LightningModule):
                 'geo_negative_damping',
                 'geo_negative_priority_min',
                 'geo_negative_priority_max',
-                'geo_desc_enabled', 'geo_desc_weight', 'geo_desc_damping') if key in descriptor_config},
+                'geo_desc_enabled', 'geo_desc_weight', 'geo_desc_damping',
+                'spatial_confidence_balance_enabled',
+                'spatial_confidence_balance_grid_size',
+                'pvgr_enabled', 'pvgr_grid_size', 'pvgr_min_grid_support',
+                'pvgr_max_anchors', 'pvgr_min_anchors',
+                'pvgr_candidates_per_grid', 'pvgr_max_recovery_points',
+                'pvgr_match_tolerance', 'pvgr_loss_strength', 'pvgr_max_weight',
+                'pvgr_damping', 'pvgr_warmup_epochs') if key in descriptor_config},
             lambda_orphan=descriptor_config.get("lambda_orphan", 0.0),
             margin=descriptor_config.get("orphan_margin", 0.1),
             beta=descriptor_config.get("orphan_beta", 20.0),
@@ -123,6 +130,18 @@ class RDDLightningModule(pl.LightningModule):
         self.warper = warper if stage == "descriptor" or self.joint_training else None
         self.validation_helper: Optional[RDD_helper] = None
         self.n_vals_plot = 32
+        self._descriptor_debug_metric_names = {
+            'loss_dual_softmax', 'loss_circle', 'loss_orphan',
+            'active_orphan_fraction',
+        }
+        if self.descriptor_loss is not None and self.descriptor_loss.positive_cap_enabled:
+            self._descriptor_debug_metric_names.add('positive_cap_active_fraction')
+        if self.descriptor_loss is not None and self.descriptor_loss.pvgr_enabled:
+            self._descriptor_debug_metric_names.update({
+                'pvgr_anchor_count', 'pvgr_weak_grid_count',
+                'pvgr_candidate_count', 'pvgr_selected_count',
+                'pvgr_mean_pose_improvement', 'pvgr_max_weight',
+            })
 
     def _current_geo_desc_weight(self) -> float:
         """Keep D inactive early, then linearly ramp it to its configured value."""
@@ -144,6 +163,14 @@ class RDDLightningModule(pl.LightningModule):
         if self.global_step < zero_steps:
             return 0.0
         return float(maximum) * min(1.0, (self.global_step - zero_steps) / ramp_steps)
+
+    def _pvgr_is_active(self) -> bool:
+        """Keep PVGR off until the descriptor has non-random confidences."""
+        return bool(
+            self.descriptor_loss is not None
+            and self.descriptor_loss.pvgr_enabled
+            and self.current_epoch >= self.descriptor_loss.pvgr_warmup_epochs
+        )
 
     # Lightning hooks ---------------------------------------------------------------
     def configure_optimizers(self):
@@ -239,12 +266,20 @@ class RDDLightningModule(pl.LightningModule):
             loss_ds, loss_h, acc_kp, orphan_metrics = self.descriptor_loss(
                 m1, m2, h1, h2, pts1, pts2, return_metrics=True,
                 geometry=geometry, geo_desc_weight=self._current_geo_desc_weight(),
+                # pts1/pts2 are descriptor-map coordinates, whereas hmap is
+                # full image resolution. F must use the descriptor-map sizes
+                # to form meaningful spatial confidence cells.
+                spatial_size0=(feats0.shape[-1], feats0.shape[-2]),
+                spatial_size1=(feats1.shape[-1], feats1.shape[-2]),
+                pvgr_active=self._pvgr_is_active(),
             )
             loss_items.append(loss_ds + loss_h)
             for metric_name, metric_value in orphan_metrics.items():
+                if metric_name not in self._descriptor_debug_metric_names:
+                    continue
                 self.log(
                     f"train/{metric_name}", metric_value, prog_bar=False,
-                    on_step=True, on_epoch=True, sync_dist=True, batch_size=1
+                    on_step=False, on_epoch=True, sync_dist=True, batch_size=1
                 )
 
             acc_coarse_items.append(check_accuracy(m1, m2))
@@ -347,7 +382,6 @@ class RDDLightningModule(pl.LightningModule):
         self.log("train/loss", loss, prog_bar=True, on_step=True, on_epoch=True, sync_dist=True)
         self.log("train/matches", matches, prog_bar=False, on_step=True, on_epoch=True, sync_dist=True)
         self.log("train/lr", self.trainer.optimizers[0].param_groups[0]['lr'], prog_bar=False, on_step=True, on_epoch=False, sync_dist=True)
-
         # Optional plotting (same behaviour as descriptor step)
         self._plot_training_matches(batch, use_model_detector=True)
 

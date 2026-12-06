@@ -99,14 +99,110 @@ def compute_hard_patch_orphan_loss(similarity, candidate_patches, num_hard_patch
     return result + (details,) if return_details else (result if return_metrics else orphan_loss)
 
 
-def dual_softmax_loss_from_similarity(dist_mat):
-    """Original focal Dual-Softmax objective, evaluated in log space."""
+def _dual_softmax_log_confidence(logits):
+    """Return the bidirectional log-confidence of ordered GT matches."""
+    return (F.log_softmax(logits.float(), dim=-2).diagonal()
+            + F.log_softmax(logits.float(), dim=-1).diagonal())
+
+
+def dual_softmax_loss_from_similarity(dist_mat, correspondence_weights=None):
+    """Focal Dual-Softmax objective, optionally reweighted per GT match.
+
+    ``correspondence_weights`` is deliberately detached by the caller.  When
+    omitted, this is bit-for-bit the original mean-reduced objective used by
+    methods A/B/C/D/E.
+    """
     if dist_mat.numel() == 0:
         return dist_mat.sum() * 0.0
-    log_conf = (F.log_softmax(dist_mat.float(), dim=-2).diagonal()
-                + F.log_softmax(dist_mat.float(), dim=-1).diagonal())
+    log_conf = _dual_softmax_log_confidence(dist_mat)
     positive_confidence = log_conf.exp()
-    return (-0.25 * (1.0 - positive_confidence).pow(2) * log_conf).mean()
+    per_correspondence = -0.25 * (1.0 - positive_confidence).pow(2) * log_conf
+    if correspondence_weights is None:
+        return per_correspondence.mean()
+    if (correspondence_weights.ndim != 1
+            or correspondence_weights.shape[0] != per_correspondence.shape[0]):
+        raise ValueError('correspondence_weights must have shape [number_of_matches]')
+    if not torch.isfinite(correspondence_weights).all() or (correspondence_weights < 0).any():
+        raise ValueError('correspondence_weights must be finite and nonnegative')
+    return (per_correspondence * correspondence_weights.detach().to(
+        device=per_correspondence.device, dtype=per_correspondence.dtype
+    )).mean()
+
+
+def spatial_confidence_balance_weights(
+        logits, points0, points1, image_size0, image_size1, grid_size=8):
+    """Return detached per-match weights from spatial Dual-Softmax imbalance.
+
+    The method uses only the current capped Dual-Softmax confidence and the
+    already-available 2D GT correspondence coordinates.  A cell's confidence
+    mass is divided by its GT-support mass, so a cell with many valid
+    correspondences is not penalised merely for being dense.  All outputs are
+    detached: the descriptor cannot game the weighting rule.
+    """
+    if logits.ndim != 2 or logits.shape[0] != logits.shape[1]:
+        raise ValueError('logits must be a square matrix')
+    if grid_size < 1:
+        raise ValueError('spatial confidence grid_size must be at least one')
+    count = logits.shape[0]
+    if points0 is None or points1 is None or image_size0 is None or image_size1 is None:
+        raise ValueError('spatial confidence balancing requires points and feature-map sizes')
+    if (points0.ndim != 2 or points1.ndim != 2
+            or points0.shape != (count, 2) or points1.shape != (count, 2)):
+        raise ValueError('spatial confidence points must have shape [number_of_matches, 2]')
+
+    def dimensions(image_size, name):
+        if len(image_size) != 2:
+            raise ValueError(f'{name} must be (width, height)')
+        width, height = (int(image_size[0]), int(image_size[1]))
+        if width <= 0 or height <= 0:
+            raise ValueError(f'{name} must contain positive dimensions')
+        return width, height
+
+    width0, height0 = dimensions(image_size0, 'image_size0')
+    width1, height1 = dimensions(image_size1, 'image_size1')
+    zero = logits.sum() * 0.0
+    if not count:
+        return logits.new_zeros((0,)).detach(), {
+            'spatial_confidence_balance_enabled': zero.detach(),
+            'spatial_confidence_weight_std': zero.detach(),
+            'spatial_confidence_weight_max': zero.detach(),
+        }
+
+    with torch.no_grad():
+        confidence = _dual_softmax_log_confidence(logits).exp().detach()
+        eps = torch.finfo(confidence.dtype).eps
+
+        def confidence_ratio(points, width, height):
+            points = points.detach().to(device=logits.device, dtype=confidence.dtype)
+            if not torch.isfinite(points).all():
+                raise ValueError('spatial confidence points must be finite')
+            cell_x = torch.floor(points[:, 0] * grid_size / width).long()
+            cell_y = torch.floor(points[:, 1] * grid_size / height).long()
+            cell_x = cell_x.clamp(0, grid_size - 1)
+            cell_y = cell_y.clamp(0, grid_size - 1)
+            cell_ids = cell_y * grid_size + cell_x
+            num_cells = grid_size * grid_size
+            support = confidence.new_zeros(num_cells)
+            mass = confidence.new_zeros(num_cells)
+            support.scatter_add_(0, cell_ids, torch.ones_like(confidence))
+            mass.scatter_add_(0, cell_ids, confidence)
+            # h_g / pi_g equals the cell's mean confidence divided by the
+            # image-pair mean confidence.  This form avoids a separate
+            # normalisation and remains defined only on supported cells.
+            local_mean = mass / support.clamp_min(1.0)
+            return local_mean[cell_ids] / confidence.mean().clamp_min(eps)
+
+        ratio0 = confidence_ratio(points0, width0, height0)
+        ratio1 = confidence_ratio(points1, width1, height1)
+        raw_weights = torch.rsqrt((ratio0 * ratio1).clamp_min(eps))
+        weights = raw_weights / raw_weights.mean().clamp_min(eps)
+        weights = weights.detach()
+
+    return weights, {
+        'spatial_confidence_balance_enabled': logits.new_ones(()).detach(),
+        'spatial_confidence_weight_std': weights.std(unbiased=False).detach(),
+        'spatial_confidence_weight_max': weights.max().detach(),
+    }
 
 
 def _cap_positive_logits(logits, positive_cap, inv_temp):
@@ -206,6 +302,292 @@ def pose_jacobians_from_correspondences(
     tangent_basis = torch.stack((tangent1, tangent2), dim=1)
     translation_jacobian = torch.linalg.cross(rotated_rays0, rays1) @ tangent_basis
     return torch.cat((rotation_jacobian, translation_jacobian), dim=1)
+
+
+def _feature_points_to_camera_rays(points, intrinsics, point_stride=1, bbox=None):
+    """Map crop-local descriptor coordinates to normalized camera rays."""
+    if points.ndim != 2 or points.shape[-1] != 2:
+        raise ValueError('points must have shape [N, 2]')
+    if intrinsics.shape != (3, 3):
+        raise ValueError('intrinsics must have shape [3, 3]')
+    if point_stride <= 0:
+        raise ValueError('point_stride must be positive')
+
+    dtype = (points.dtype if points.is_floating_point()
+             and points.dtype not in (torch.float16, torch.bfloat16)
+             else torch.float32)
+    if bbox is None:
+        offset = torch.zeros(2, device=points.device, dtype=dtype)
+    else:
+        bbox = torch.as_tensor(bbox, device=points.device, dtype=dtype).reshape(-1)
+        if bbox.numel() != 2:
+            raise ValueError('bbox must have shape [2] in (row, column) order')
+        offset = bbox[[1, 0]]
+
+    pixels = points.to(dtype=dtype) * float(point_stride) + offset + 0.5
+    ones = torch.ones((points.shape[0], 1), device=points.device, dtype=dtype)
+    homogeneous = torch.cat((pixels, ones), dim=1)
+    rays = torch.linalg.solve(
+        intrinsics.to(device=points.device, dtype=dtype), homogeneous.t()
+    ).t()
+    return rays / rays[:, 2:3].clamp_min(torch.finfo(dtype).eps)
+
+
+def epipolar_residuals_from_correspondences(
+        points0, points1, intrinsics0, intrinsics1, pose01, point_stride=1,
+        bbox0=None, bbox1=None):
+    """Return signed GT-pose epipolar residuals for arbitrary predicted pairs."""
+    if points0.shape != points1.shape or points0.ndim != 2 or points0.shape[-1] != 2:
+        raise ValueError('points0 and points1 must have shape [N, 2]')
+    if pose01.shape[-2:] != (4, 4):
+        raise ValueError('pose01 must have shape [4, 4]')
+    rays0 = _feature_points_to_camera_rays(
+        points0, intrinsics0, point_stride=point_stride, bbox=bbox0
+    )
+    rays1 = _feature_points_to_camera_rays(
+        points1, intrinsics1, point_stride=point_stride, bbox=bbox1
+    )
+    dtype = rays0.dtype
+    pose01 = pose01.to(device=rays0.device, dtype=dtype)
+    translation = pose01[:3, 3]
+    translation_norm = torch.linalg.vector_norm(translation)
+    if translation_norm.detach().item() <= torch.finfo(dtype).eps:
+        return None
+    essential = _skew_symmetric(translation / translation_norm) @ pose01[:3, :3]
+    return torch.einsum('ni,ij,nj->n', rays1, essential, rays0)
+
+
+def _pvgr_cell_ids(points, image_size, grid_size):
+    """Return fixed-grid ids for descriptor-map coordinates."""
+    if image_size is None or len(image_size) != 2:
+        raise ValueError('PVGR requires image sizes as (width, height)')
+    width, height = int(image_size[0]), int(image_size[1])
+    if width <= 0 or height <= 0:
+        raise ValueError('PVGR image sizes must be positive')
+    cell_x = torch.floor(points[:, 0] * grid_size / width).long().clamp(0, grid_size - 1)
+    cell_y = torch.floor(points[:, 1] * grid_size / height).long().clamp(0, grid_size - 1)
+    return cell_y * grid_size + cell_x
+
+
+def _pvgr_recovery_scores(confidence, cell_ids, grid_size, min_support):
+    """Score only cells that are uniformly weak, not cells with a strong peak."""
+    num_cells = grid_size * grid_size
+    support = confidence.new_zeros(num_cells)
+    mass = confidence.new_zeros(num_cells)
+    support.scatter_add_(0, cell_ids, torch.ones_like(confidence))
+    mass.scatter_add_(0, cell_ids, confidence)
+    local_mean = mass / support.clamp_min(1.0)
+    local_max = confidence.new_full((num_cells,), -torch.inf)
+    for cell in range(num_cells):
+        values = confidence[cell_ids == cell]
+        if values.numel():
+            local_max[cell] = values.max()
+
+    supported = support >= min_support
+    scores = confidence.new_zeros(num_cells)
+    if not supported.any():
+        return scores, support
+    eps = torch.finfo(confidence.dtype).eps
+    mean_reference = local_mean[supported].median().clamp_min(eps)
+    peak_reference = local_max[supported].median().clamp_min(eps)
+    relative_strength = torch.maximum(
+        local_mean / mean_reference,
+        local_max / peak_reference,
+    )
+    scores[supported] = (1.0 - relative_strength[supported]).clamp_min(0.0)
+    return scores, support
+
+
+def _pvgr_diverse_anchors(confidence, eligible, cell_ids0, cell_ids1, max_anchors):
+    """Keep high-confidence anchors spatially diverse in both images."""
+    selected = []
+    used0, used1 = set(), set()
+    for index in torch.argsort(confidence, descending=True).tolist():
+        if not bool(eligible[index]):
+            continue
+        cell0, cell1 = int(cell_ids0[index]), int(cell_ids1[index])
+        if cell0 in used0 or cell1 in used1:
+            continue
+        selected.append(index)
+        used0.add(cell0)
+        used1.add(cell1)
+        if len(selected) >= max_anchors:
+            break
+    return selected
+
+
+def pose_validated_grid_recovery_weights(
+        logits, points0, points1, image_size0, image_size1, geometry,
+        grid_size=8, min_grid_support=4, max_anchors=32, min_anchors=8,
+        candidates_per_grid=2, max_recovery_points=8, match_tolerance=1.5,
+        loss_strength=0.5, max_weight=1.5, damping=1e-3):
+    """Return detached B-loss weights selected by a sparse pose-consistency test.
+
+    The selection is intentionally non-differentiable.  It validates only
+    near-GT mutual matches, then strengthens their original GT positives; it
+    never promotes an off-diagonal match to a new pseudo-positive.
+    """
+    if logits.ndim != 2 or logits.shape[0] != logits.shape[1]:
+        raise ValueError('PVGR logits must be square')
+    count = logits.shape[0]
+    if points0.shape != (count, 2) or points1.shape != (count, 2):
+        raise ValueError('PVGR points must have shape [number_of_matches, 2]')
+    if grid_size < 1 or min_grid_support < 1:
+        raise ValueError('PVGR grid size and minimum support must be positive')
+    if max_anchors < min_anchors or min_anchors < 5:
+        raise ValueError('PVGR requires max_anchors >= min_anchors >= 5')
+    if candidates_per_grid < 1 or max_recovery_points < 1:
+        raise ValueError('PVGR candidate counts must be positive')
+    if match_tolerance < 0 or loss_strength < 0 or max_weight < 1 or damping <= 0:
+        raise ValueError('PVGR settings are outside their valid ranges')
+
+    zero = logits.sum() * 0.0
+    metrics = {
+        'pvgr_anchor_count': zero.detach(),
+        'pvgr_weak_grid_count': zero.detach(),
+        'pvgr_candidate_count': zero.detach(),
+        'pvgr_selected_count': zero.detach(),
+        'pvgr_mean_pose_improvement': zero.detach(),
+        'pvgr_max_weight': zero.detach(),
+    }
+    if count < min_anchors:
+        return None, metrics
+
+    with torch.no_grad():
+        confidence = _dual_softmax_log_confidence(logits).exp().detach()
+        cell_ids0 = _pvgr_cell_ids(points0.detach(), image_size0, grid_size)
+        cell_ids1 = _pvgr_cell_ids(points1.detach(), image_size1, grid_size)
+        weak0, _ = _pvgr_recovery_scores(confidence, cell_ids0, grid_size, min_grid_support)
+        weak1, _ = _pvgr_recovery_scores(confidence, cell_ids1, grid_size, min_grid_support)
+        weak_pair_score = torch.sqrt(weak0[cell_ids0] * weak1[cell_ids1])
+        weak_pair = weak_pair_score > 0
+
+        row_choice = logits.detach().argmax(dim=1)
+        col_choice = logits.detach().argmax(dim=0)
+        indices = torch.arange(count, device=logits.device)
+        mutual = col_choice[row_choice] == indices
+        target_distance = torch.linalg.vector_norm(
+            points1[row_choice].float() - points1.float(), dim=1
+        )
+        reliable = mutual & (target_distance <= match_tolerance)
+
+        anchor_indices = _pvgr_diverse_anchors(
+            confidence, reliable & ~weak_pair, cell_ids0, cell_ids1, max_anchors
+        )
+        metrics['pvgr_anchor_count'] = zero.new_tensor(float(len(anchor_indices))).detach()
+        weak_grids = ((weak0 > 0).sum() + (weak1 > 0).sum()) * 0.5
+        metrics['pvgr_weak_grid_count'] = weak_grids.detach()
+        if len(anchor_indices) < min_anchors:
+            return None, metrics
+
+        candidate_indices = []
+        for cell in range(grid_size * grid_size):
+            local = torch.where(reliable & weak_pair & (cell_ids0 == cell))[0]
+            if local.numel():
+                ranking = local[torch.argsort(confidence[local], descending=True)]
+                candidate_indices.extend(ranking[:candidates_per_grid].tolist())
+        metrics['pvgr_candidate_count'] = zero.new_tensor(float(len(candidate_indices))).detach()
+        if not candidate_indices:
+            return None, metrics
+
+        anchor_tensor = torch.as_tensor(anchor_indices, device=logits.device, dtype=torch.long)
+        candidate_tensor = torch.as_tensor(candidate_indices, device=logits.device, dtype=torch.long)
+        predicted_targets_anchor = row_choice[anchor_tensor]
+        predicted_targets_candidate = row_choice[candidate_tensor]
+        common_geometry = {
+            'intrinsics0': geometry['intrinsics0'],
+            'intrinsics1': geometry['intrinsics1'],
+            'pose01': geometry['pose01'],
+            'point_stride': geometry.get('point_stride', 1),
+            'bbox0': geometry.get('bbox0'),
+            'bbox1': geometry.get('bbox1'),
+        }
+        anchor_jacobians = pose_jacobians_from_correspondences(
+            points0[anchor_tensor], points1[predicted_targets_anchor], **common_geometry
+        )
+        anchor_residuals = epipolar_residuals_from_correspondences(
+            points0[anchor_tensor], points1[predicted_targets_anchor], **common_geometry
+        )
+        candidate_jacobians = pose_jacobians_from_correspondences(
+            points0[candidate_tensor], points1[predicted_targets_candidate], **common_geometry
+        )
+        candidate_residuals = epipolar_residuals_from_correspondences(
+            points0[candidate_tensor], points1[predicted_targets_candidate], **common_geometry
+        )
+        if (anchor_jacobians is None or anchor_residuals is None
+                or candidate_jacobians is None or candidate_residuals is None):
+            return None, metrics
+
+        dtype = anchor_jacobians.dtype
+        eye = torch.eye(5, device=logits.device, dtype=dtype)
+        information = anchor_jacobians.t() @ anchor_jacobians + damping * eye
+        vector = anchor_jacobians.t() @ anchor_residuals.to(dtype)
+
+        def pose_deviation(matrix, rhs):
+            return torch.linalg.vector_norm(-torch.linalg.solve(matrix, rhs))
+
+        try:
+            current_error = pose_deviation(information, vector)
+        except RuntimeError:
+            return None, metrics
+
+        selected_positions, improvements = [], []
+        used0, used1 = set(), set()
+        available = set(range(len(candidate_indices)))
+        for _ in range(max_recovery_points):
+            best_position, best_utility, best_state = None, 0.0, None
+            for position in available:
+                index = candidate_indices[position]
+                cell0, cell1 = int(cell_ids0[index]), int(cell_ids1[index])
+                if cell0 in used0 or cell1 in used1:
+                    continue
+                jacobian = candidate_jacobians[position]
+                residual = candidate_residuals[position].to(dtype)
+                next_information = information + torch.outer(jacobian, jacobian)
+                next_vector = vector + jacobian * residual
+                try:
+                    next_error = pose_deviation(next_information, next_vector)
+                except RuntimeError:
+                    continue
+                if not torch.isfinite(next_error) or next_error >= current_error:
+                    continue
+                sign, next_logdet = torch.linalg.slogdet(next_information)
+                _, current_logdet = torch.linalg.slogdet(information)
+                if sign <= 0:
+                    continue
+                improvement = current_error - next_error
+                utility = improvement * (next_logdet - current_logdet).clamp_min(0.0)
+                value = float(utility)
+                if value > best_utility:
+                    best_position = position
+                    best_utility = value
+                    best_state = (next_information, next_vector, next_error, improvement, cell0, cell1)
+            if best_position is None:
+                break
+            information, vector, current_error, improvement, cell0, cell1 = best_state
+            selected_positions.append(best_position)
+            improvements.append(improvement)
+            used0.add(cell0)
+            used1.add(cell1)
+            available.remove(best_position)
+
+        if not selected_positions:
+            return None, metrics
+        selected_tensor = candidate_tensor[torch.as_tensor(
+            selected_positions, device=logits.device, dtype=torch.long
+        )]
+        raw_weights = torch.ones_like(confidence)
+        # Weakness decides eligibility; pose validation decides selection.
+        # A fixed bounded boost avoids making the loss magnitude depend on an
+        # arbitrary confidence scale at the current training epoch.
+        raw_weights[selected_tensor] = min(1.0 + loss_strength, max_weight)
+        weights = (raw_weights / raw_weights.mean().clamp_min(torch.finfo(dtype).eps)).detach()
+        metrics.update({
+            'pvgr_selected_count': zero.new_tensor(float(len(selected_positions))).detach(),
+            'pvgr_mean_pose_improvement': torch.stack(improvements).mean().detach(),
+            'pvgr_max_weight': weights.max().detach(),
+        })
+        return weights, metrics
 
 
 def geometric_descriptor_loss_from_logits(logits, jacobians, damping=1e-3):
@@ -366,7 +748,14 @@ def focal_dual_softmax_with_gradient_gates(
         negative_gradient_floor=-0.25,
         negative_gradient_redistribution_enabled=False,
         negative_gradient_redistribution_max_scale=4.0, return_metrics=False,
-        return_logits=False, negative_gradient_geometry_scores=None):
+        return_logits=False, negative_gradient_geometry_scores=None,
+        spatial_confidence_balance_enabled=False,
+        spatial_confidence_balance_points0=None,
+        spatial_confidence_balance_points1=None,
+        spatial_confidence_balance_image_size0=None,
+        spatial_confidence_balance_image_size1=None,
+        spatial_confidence_balance_grid_size=8,
+        correspondence_weights=None):
     """Focal Dual-Softmax with an optional positive cap and negative gate.
 
     The forward similarity of every negative is unchanged.  An already-easy
@@ -395,6 +784,8 @@ def focal_dual_softmax_with_gradient_gates(
         if not torch.isfinite(negative_gradient_geometry_scores).all():
             raise ValueError('geometric priorities must be finite')
         negative_gradient_geometry_scores = negative_gradient_geometry_scores.detach()
+    if spatial_confidence_balance_grid_size < 1:
+        raise ValueError('spatial_confidence_balance_grid_size must be at least one')
 
     count = cosine_similarity.shape[0]
     logits = cosine_similarity * inv_temp
@@ -404,6 +795,9 @@ def focal_dual_softmax_with_gradient_gates(
             'positive_cap_active_fraction': zero.detach(),
             'negative_gradient_gate_inactive_fraction': zero.detach(),
             'negative_gradient_redistribution_enabled': zero.detach(),
+            'spatial_confidence_balance_enabled': zero.detach(),
+            'spatial_confidence_weight_std': zero.detach(),
+            'spatial_confidence_weight_max': zero.detach(),
         }
         if return_metrics:
             return (zero, metrics, logits) if return_logits else (zero, metrics)
@@ -435,7 +829,24 @@ def focal_dual_softmax_with_gradient_gates(
     else:
         inactive_fraction = zero.detach()
 
-    loss = dual_softmax_loss_from_similarity(logits)
+    if correspondence_weights is not None and spatial_confidence_balance_enabled:
+        raise ValueError('use either external correspondence weights or spatial confidence balancing')
+    if spatial_confidence_balance_enabled:
+        correspondence_weights, spatial_confidence_metrics = spatial_confidence_balance_weights(
+            logits,
+            spatial_confidence_balance_points0,
+            spatial_confidence_balance_points1,
+            spatial_confidence_balance_image_size0,
+            spatial_confidence_balance_image_size1,
+            grid_size=spatial_confidence_balance_grid_size,
+        )
+    else:
+        spatial_confidence_metrics = {
+            'spatial_confidence_balance_enabled': zero.detach(),
+            'spatial_confidence_weight_std': zero.detach(),
+            'spatial_confidence_weight_max': zero.detach(),
+        }
+    loss = dual_softmax_loss_from_similarity(logits, correspondence_weights)
     metrics = {
         'positive_cap_active_fraction': (
             cap_active.float().mean().detach() if positive_cap_enabled else zero.detach()
@@ -445,6 +856,7 @@ def focal_dual_softmax_with_gradient_gates(
             float(negative_gradient_redistribution_enabled)
         ).detach(),
     }
+    metrics.update(spatial_confidence_metrics)
     if return_metrics:
         return (loss, metrics, logits) if return_logits else (loss, metrics)
     return loss
@@ -498,7 +910,15 @@ class DescriptorLoss(nn.Module):
                  geo_negative_damping=1e-3,
                  geo_negative_priority_min=0.5, geo_negative_priority_max=2.0,
                  geo_desc_enabled=False, geo_desc_weight=0.0,
-                 geo_desc_damping=1e-3):
+                 geo_desc_damping=1e-3,
+                 spatial_confidence_balance_enabled=False,
+                 spatial_confidence_balance_grid_size=8,
+                 pvgr_enabled=False, pvgr_grid_size=8,
+                 pvgr_min_grid_support=4, pvgr_max_anchors=32,
+                 pvgr_min_anchors=8, pvgr_candidates_per_grid=2,
+                 pvgr_max_recovery_points=8, pvgr_match_tolerance=1.5,
+                 pvgr_loss_strength=0.5, pvgr_max_weight=1.5,
+                 pvgr_damping=1e-3, pvgr_warmup_epochs=2):
         super().__init__()
         if descriptor_loss_mode not in {'focal_dual_softmax', 'circle'}:
             raise ValueError('descriptor_loss_mode must be focal_dual_softmax or circle')
@@ -530,6 +950,24 @@ class DescriptorLoss(nn.Module):
             raise ValueError('geo_desc_weight must be nonnegative')
         if geo_desc_damping <= 0:
             raise ValueError('geo_desc_damping must be positive')
+        if (spatial_confidence_balance_enabled
+                and descriptor_loss_mode != 'focal_dual_softmax'):
+            raise ValueError('spatial confidence balancing requires focal_dual_softmax mode')
+        if spatial_confidence_balance_grid_size < 1:
+            raise ValueError('spatial_confidence_balance_grid_size must be at least one')
+        if pvgr_enabled and descriptor_loss_mode != 'focal_dual_softmax':
+            raise ValueError('PVGR requires focal_dual_softmax mode')
+        if pvgr_enabled and spatial_confidence_balance_enabled:
+            raise ValueError('PVGR and spatial confidence balancing are mutually exclusive')
+        if pvgr_grid_size < 1 or pvgr_min_grid_support < 1:
+            raise ValueError('PVGR grid size and minimum support must be positive')
+        if pvgr_max_anchors < pvgr_min_anchors or pvgr_min_anchors < 5:
+            raise ValueError('PVGR requires max_anchors >= min_anchors >= 5')
+        if pvgr_candidates_per_grid < 1 or pvgr_max_recovery_points < 1:
+            raise ValueError('PVGR candidate counts must be positive')
+        if (pvgr_match_tolerance < 0 or pvgr_loss_strength < 0
+                or pvgr_max_weight < 1 or pvgr_damping <= 0 or pvgr_warmup_epochs < 0):
+            raise ValueError('PVGR settings are outside their valid ranges')
         self.inv_temp = inv_temp
         self.descriptor_loss_weight = descriptor_loss_weight
         self.heatmap_weight = heatmap_weight
@@ -557,21 +995,36 @@ class DescriptorLoss(nn.Module):
         self.geo_desc_enabled = geo_desc_enabled
         self.geo_desc_weight = geo_desc_weight
         self.geo_desc_damping = geo_desc_damping
+        self.spatial_confidence_balance_enabled = spatial_confidence_balance_enabled
+        self.spatial_confidence_balance_grid_size = spatial_confidence_balance_grid_size
+        self.pvgr_enabled = pvgr_enabled
+        self.pvgr_grid_size = pvgr_grid_size
+        self.pvgr_min_grid_support = pvgr_min_grid_support
+        self.pvgr_max_anchors = pvgr_max_anchors
+        self.pvgr_min_anchors = pvgr_min_anchors
+        self.pvgr_candidates_per_grid = pvgr_candidates_per_grid
+        self.pvgr_max_recovery_points = pvgr_max_recovery_points
+        self.pvgr_match_tolerance = pvgr_match_tolerance
+        self.pvgr_loss_strength = pvgr_loss_strength
+        self.pvgr_max_weight = pvgr_max_weight
+        self.pvgr_damping = pvgr_damping
+        self.pvgr_warmup_epochs = pvgr_warmup_epochs
 
     def forward(self, m1, m2, h1, h2, pts1, pts2, return_metrics=False,
-                geometry=None, geo_desc_weight=None):
+                geometry=None, geo_desc_weight=None,
+                spatial_size0=None, spatial_size1=None, pvgr_active=True):
         if m1.size() != m2.size() or m1.dim() != 2:
             raise RuntimeError('Error: descriptor matrices must have matching 2D shapes')
         normalized_m1 = F.normalize(m1, dim=-1)
         normalized_m2 = F.normalize(m2, dim=-1)
         cosine_similarity = normalized_m1 @ normalized_m2.t()
         active_geo_desc_weight = self.geo_desc_weight if geo_desc_weight is None else geo_desc_weight
-        needs_geometry = (
+        needs_jacobians = (
             self.geo_negative_redistribution_enabled
             or (self.geo_desc_enabled and active_geo_desc_weight > 0)
         )
         jacobians = None
-        if needs_geometry:
+        if needs_jacobians:
             if geometry is None:
                 raise ValueError('geometry is required for geometry-guided descriptor training')
             jacobians = pose_jacobians_from_correspondences(
@@ -606,6 +1059,36 @@ class DescriptorLoss(nn.Module):
                 'geo_negative_geometry_available': zero_similarity.detach(),
                 'geo_negative_priority_max': zero_similarity.detach(),
             }
+        pvgr_weights = None
+        pvgr_metrics = {
+            'pvgr_anchor_count': zero_similarity.detach(),
+            'pvgr_weak_grid_count': zero_similarity.detach(),
+            'pvgr_candidate_count': zero_similarity.detach(),
+            'pvgr_selected_count': zero_similarity.detach(),
+            'pvgr_mean_pose_improvement': zero_similarity.detach(),
+            'pvgr_max_weight': zero_similarity.detach(),
+        }
+        if self.pvgr_enabled and pvgr_active:
+            if geometry is None:
+                raise ValueError('geometry is required for PVGR')
+            pvgr_logits = cosine_similarity * self.inv_temp
+            if self.positive_cap_enabled:
+                pvgr_logits = _cap_positive_logits(
+                    pvgr_logits, self.positive_cap, self.inv_temp
+                )
+            pvgr_weights, pvgr_metrics = pose_validated_grid_recovery_weights(
+                pvgr_logits, pts1, pts2, spatial_size0, spatial_size1, geometry,
+                grid_size=self.pvgr_grid_size,
+                min_grid_support=self.pvgr_min_grid_support,
+                max_anchors=self.pvgr_max_anchors,
+                min_anchors=self.pvgr_min_anchors,
+                candidates_per_grid=self.pvgr_candidates_per_grid,
+                max_recovery_points=self.pvgr_max_recovery_points,
+                match_tolerance=self.pvgr_match_tolerance,
+                loss_strength=self.pvgr_loss_strength,
+                max_weight=self.pvgr_max_weight,
+                damping=self.pvgr_damping,
+            )
         if self.descriptor_loss_mode == 'focal_dual_softmax':
             descriptor_base, gate_metrics, geometry_logits = focal_dual_softmax_with_gradient_gates(
                 cosine_similarity,
@@ -620,6 +1103,13 @@ class DescriptorLoss(nn.Module):
                 ),
                 negative_gradient_redistribution_max_scale=self.negative_gradient_redistribution_max_scale,
                 negative_gradient_geometry_scores=geometry_scores,
+                spatial_confidence_balance_enabled=self.spatial_confidence_balance_enabled,
+                spatial_confidence_balance_points0=pts1,
+                spatial_confidence_balance_points1=pts2,
+                spatial_confidence_balance_image_size0=spatial_size0,
+                spatial_confidence_balance_image_size1=spatial_size1,
+                spatial_confidence_balance_grid_size=self.spatial_confidence_balance_grid_size,
+                correspondence_weights=pvgr_weights,
                 return_metrics=True,
                 return_logits=True,
             )
@@ -633,6 +1123,9 @@ class DescriptorLoss(nn.Module):
                 'positive_cap_active_fraction': cosine_similarity.new_zeros(()),
                 'negative_gradient_gate_inactive_fraction': cosine_similarity.new_zeros(()),
                 'negative_gradient_redistribution_enabled': cosine_similarity.new_zeros(()),
+                'spatial_confidence_balance_enabled': cosine_similarity.new_zeros(()),
+                'spatial_confidence_weight_std': cosine_similarity.new_zeros(()),
+                'spatial_confidence_weight_max': cosine_similarity.new_zeros(()),
             }
             geometry_logits = None
         descriptor_loss = self.descriptor_loss_weight * descriptor_base
@@ -696,6 +1189,7 @@ class DescriptorLoss(nn.Module):
         metrics.update(gate_metrics)
         metrics.update(geo_negative_metrics)
         metrics.update(geo_desc_metrics)
+        metrics.update(pvgr_metrics)
         if return_metrics:
             return (descriptor_loss + self.lambda_orphan * orphan_loss
                     + active_geo_desc_weight * geo_desc_loss), loss_h, 0.5 * (acc1 + acc2), metrics
