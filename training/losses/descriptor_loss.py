@@ -420,7 +420,9 @@ def pose_validated_grid_recovery_weights(
         logits, points0, points1, image_size0, image_size1, geometry,
         grid_size=8, min_grid_support=4, max_anchors=32, min_anchors=8,
         candidates_per_grid=2, max_recovery_points=8, match_tolerance=1.5,
-        loss_strength=0.5, max_weight=1.5, damping=1e-3):
+        loss_strength=0.5, max_weight=1.5, damping=1e-3,
+        utility_weighted_enabled=False,
+        utility_rank_min=0.75, utility_rank_max=1.25):
     """Return detached B-loss weights selected by a sparse pose-consistency test.
 
     The selection is intentionally non-differentiable.  It validates only
@@ -440,6 +442,8 @@ def pose_validated_grid_recovery_weights(
         raise ValueError('PVGR candidate counts must be positive')
     if match_tolerance < 0 or loss_strength < 0 or max_weight < 1 or damping <= 0:
         raise ValueError('PVGR settings are outside their valid ranges')
+    if utility_rank_min < 0 or utility_rank_max < utility_rank_min:
+        raise ValueError('PVGR utility rank range must be nonnegative and ordered')
 
     zero = logits.sum() * 0.0
     metrics = {
@@ -449,6 +453,7 @@ def pose_validated_grid_recovery_weights(
         'pvgr_selected_count': zero.detach(),
         'pvgr_mean_pose_improvement': zero.detach(),
         'pvgr_max_weight': zero.detach(),
+        'pvgr_utility_factor_std': zero.detach(),
     }
     if count < min_anchors:
         return None, metrics
@@ -531,7 +536,7 @@ def pose_validated_grid_recovery_weights(
         except RuntimeError:
             return None, metrics
 
-        selected_positions, improvements = [], []
+        selected_positions, improvements, utilities = [], [], []
         used0, used1 = set(), set()
         available = set(range(len(candidate_indices)))
         for _ in range(max_recovery_points):
@@ -561,12 +566,16 @@ def pose_validated_grid_recovery_weights(
                 if value > best_utility:
                     best_position = position
                     best_utility = value
-                    best_state = (next_information, next_vector, next_error, improvement, cell0, cell1)
+                    best_state = (
+                        next_information, next_vector, next_error, improvement,
+                        utility, cell0, cell1,
+                    )
             if best_position is None:
                 break
-            information, vector, current_error, improvement, cell0, cell1 = best_state
+            information, vector, current_error, improvement, utility, cell0, cell1 = best_state
             selected_positions.append(best_position)
             improvements.append(improvement)
+            utilities.append(utility)
             used0.add(cell0)
             used1.add(cell1)
             available.remove(best_position)
@@ -577,15 +586,36 @@ def pose_validated_grid_recovery_weights(
             selected_positions, device=logits.device, dtype=torch.long
         )]
         raw_weights = torch.ones_like(confidence)
-        # Weakness decides eligibility; pose validation decides selection.
-        # A fixed bounded boost avoids making the loss magnitude depend on an
-        # arbitrary confidence scale at the current training epoch.
-        raw_weights[selected_tensor] = min(1.0 + loss_strength, max_weight)
+        # Weakness decides eligibility and pose validation decides selection.
+        # Original PVGR uses the fixed boost exactly as before.  G-U changes
+        # only the distribution of that boost among already-selected GT pairs;
+        # ranking avoids dependence on camera/depth-specific utility scales.
+        if utility_weighted_enabled:
+            utility_count = len(utilities)
+            if utility_count == 1:
+                utility_factors = confidence.new_ones(1)
+            else:
+                utility_values = torch.stack(utilities).to(dtype=confidence.dtype)
+                order = torch.argsort(utility_values)
+                ranks = torch.empty(utility_count, device=logits.device, dtype=confidence.dtype)
+                ranks[order] = torch.arange(utility_count, device=logits.device, dtype=confidence.dtype)
+                utility_factors = utility_rank_min + (
+                    utility_rank_max - utility_rank_min
+                ) * ranks / float(utility_count - 1)
+            raw_weights[selected_tensor] = torch.clamp(
+                1.0 + loss_strength * utility_factors,
+                max=max_weight,
+            )
+            utility_factor_std = utility_factors.std(unbiased=False).detach()
+        else:
+            raw_weights[selected_tensor] = min(1.0 + loss_strength, max_weight)
+            utility_factor_std = zero.detach()
         weights = (raw_weights / raw_weights.mean().clamp_min(torch.finfo(dtype).eps)).detach()
         metrics.update({
             'pvgr_selected_count': zero.new_tensor(float(len(selected_positions))).detach(),
             'pvgr_mean_pose_improvement': torch.stack(improvements).mean().detach(),
             'pvgr_max_weight': weights.max().detach(),
+            'pvgr_utility_factor_std': utility_factor_std,
         })
         return weights, metrics
 
@@ -918,7 +948,9 @@ class DescriptorLoss(nn.Module):
                  pvgr_min_anchors=8, pvgr_candidates_per_grid=2,
                  pvgr_max_recovery_points=8, pvgr_match_tolerance=1.5,
                  pvgr_loss_strength=0.5, pvgr_max_weight=1.5,
-                 pvgr_damping=1e-3, pvgr_warmup_epochs=2):
+                 pvgr_damping=1e-3, pvgr_warmup_epochs=2,
+                 pvgr_utility_weighted_enabled=False,
+                 pvgr_utility_rank_min=0.75, pvgr_utility_rank_max=1.25):
         super().__init__()
         if descriptor_loss_mode not in {'focal_dual_softmax', 'circle'}:
             raise ValueError('descriptor_loss_mode must be focal_dual_softmax or circle')
@@ -968,6 +1000,8 @@ class DescriptorLoss(nn.Module):
         if (pvgr_match_tolerance < 0 or pvgr_loss_strength < 0
                 or pvgr_max_weight < 1 or pvgr_damping <= 0 or pvgr_warmup_epochs < 0):
             raise ValueError('PVGR settings are outside their valid ranges')
+        if pvgr_utility_rank_min < 0 or pvgr_utility_rank_max < pvgr_utility_rank_min:
+            raise ValueError('PVGR utility rank range must be nonnegative and ordered')
         self.inv_temp = inv_temp
         self.descriptor_loss_weight = descriptor_loss_weight
         self.heatmap_weight = heatmap_weight
@@ -1009,6 +1043,9 @@ class DescriptorLoss(nn.Module):
         self.pvgr_max_weight = pvgr_max_weight
         self.pvgr_damping = pvgr_damping
         self.pvgr_warmup_epochs = pvgr_warmup_epochs
+        self.pvgr_utility_weighted_enabled = pvgr_utility_weighted_enabled
+        self.pvgr_utility_rank_min = pvgr_utility_rank_min
+        self.pvgr_utility_rank_max = pvgr_utility_rank_max
 
     def forward(self, m1, m2, h1, h2, pts1, pts2, return_metrics=False,
                 geometry=None, geo_desc_weight=None,
@@ -1067,6 +1104,7 @@ class DescriptorLoss(nn.Module):
             'pvgr_selected_count': zero_similarity.detach(),
             'pvgr_mean_pose_improvement': zero_similarity.detach(),
             'pvgr_max_weight': zero_similarity.detach(),
+            'pvgr_utility_factor_std': zero_similarity.detach(),
         }
         if self.pvgr_enabled and pvgr_active:
             if geometry is None:
@@ -1088,6 +1126,9 @@ class DescriptorLoss(nn.Module):
                 loss_strength=self.pvgr_loss_strength,
                 max_weight=self.pvgr_max_weight,
                 damping=self.pvgr_damping,
+                utility_weighted_enabled=self.pvgr_utility_weighted_enabled,
+                utility_rank_min=self.pvgr_utility_rank_min,
+                utility_rank_max=self.pvgr_utility_rank_max,
             )
         if self.descriptor_loss_mode == 'focal_dual_softmax':
             descriptor_base, gate_metrics, geometry_logits = focal_dual_softmax_with_gradient_gates(

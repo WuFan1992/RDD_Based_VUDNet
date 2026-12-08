@@ -117,7 +117,9 @@ class RDDLightningModule(pl.LightningModule):
                 'pvgr_max_anchors', 'pvgr_min_anchors',
                 'pvgr_candidates_per_grid', 'pvgr_max_recovery_points',
                 'pvgr_match_tolerance', 'pvgr_loss_strength', 'pvgr_max_weight',
-                'pvgr_damping', 'pvgr_warmup_epochs') if key in descriptor_config},
+                'pvgr_damping', 'pvgr_warmup_epochs',
+                'pvgr_utility_weighted_enabled',
+                'pvgr_utility_rank_min', 'pvgr_utility_rank_max') if key in descriptor_config},
             lambda_orphan=descriptor_config.get("lambda_orphan", 0.0),
             margin=descriptor_config.get("orphan_margin", 0.1),
             beta=descriptor_config.get("orphan_beta", 20.0),
@@ -142,6 +144,9 @@ class RDDLightningModule(pl.LightningModule):
                 'pvgr_candidate_count', 'pvgr_selected_count',
                 'pvgr_mean_pose_improvement', 'pvgr_max_weight',
             })
+        if (self.descriptor_loss is not None
+                and self.descriptor_loss.pvgr_utility_weighted_enabled):
+            self._descriptor_debug_metric_names.add('pvgr_utility_factor_std')
 
     def _current_geo_desc_weight(self) -> float:
         """Keep D inactive early, then linearly ramp it to its configured value."""

@@ -55,6 +55,11 @@ _CN.RDD.DESCRIPTOR.PVGR_LOSS_STRENGTH = 0.5
 _CN.RDD.DESCRIPTOR.PVGR_MAX_WEIGHT = 1.5
 _CN.RDD.DESCRIPTOR.PVGR_DAMPING = 1e-3
 _CN.RDD.DESCRIPTOR.PVGR_WARMUP_EPOCHS = 2
+# G-U: retain PVGR selection but distribute its fixed positive boost by the
+# rank of each selected point's detached marginal pose utility.
+_CN.RDD.DESCRIPTOR.PVGR_UTILITY_WEIGHTED_ENABLED = False
+_CN.RDD.DESCRIPTOR.PVGR_UTILITY_RANK_MIN = 0.75
+_CN.RDD.DESCRIPTOR.PVGR_UTILITY_RANK_MAX = 1.25
 # E: use detached geometric complementarity only to route the easy-negative
 # gradient budget over hard negatives. It never changes positive supervision.
 _CN.RDD.DESCRIPTOR.GEO_NEGATIVE_REDISTRIBUTION_ENABLED = False
