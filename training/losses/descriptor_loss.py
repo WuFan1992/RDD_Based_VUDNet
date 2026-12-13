@@ -925,9 +925,9 @@ def circle_loss_from_similarity(cosine_similarity, margin=0.25, gamma=80.0):
 
 
 class DescriptorLoss(nn.Module):
-    """A: focal Dual-Softmax; B: pair-wise Circle Loss. Orphan loss is shared."""
+    """Descriptor objective: Dual-Softmax/Circle, orphan, and optional PVGR."""
 
-    def __init__(self, inv_temp=20, descriptor_loss_weight=5.0, heatmap_weight=1.0,
+    def __init__(self, inv_temp=20, descriptor_loss_weight=5.0,
                  lambda_orphan=0.0, margin=0.1, beta=20.0, num_candidate_patches=8,
                  num_hard_patches=2, patch_size=8.0, min_patch_points=10,
                  margin_confusion=0.1, descriptor_loss_mode='focal_dual_softmax',
@@ -1004,7 +1004,6 @@ class DescriptorLoss(nn.Module):
             raise ValueError('PVGR utility rank range must be nonnegative and ordered')
         self.inv_temp = inv_temp
         self.descriptor_loss_weight = descriptor_loss_weight
-        self.heatmap_weight = heatmap_weight
         self.lambda_orphan = lambda_orphan
         self.margin = margin
         self.beta = beta
@@ -1047,7 +1046,7 @@ class DescriptorLoss(nn.Module):
         self.pvgr_utility_rank_min = pvgr_utility_rank_min
         self.pvgr_utility_rank_max = pvgr_utility_rank_max
 
-    def forward(self, m1, m2, h1, h2, pts1, pts2, return_metrics=False,
+    def forward(self, m1, m2, pts1, pts2, return_metrics=False,
                 geometry=None, geo_desc_weight=None,
                 spatial_size0=None, spatial_size1=None, pvgr_active=True):
         if m1.size() != m2.size() or m1.dim() != 2:
@@ -1190,9 +1189,6 @@ class DescriptorLoss(nn.Module):
                 'mean_positive_minus_orphan': scaled_similarity.new_zeros(()),
             }
 
-        loss_h1, acc1 = heatmap_loss(h1, pts1)
-        loss_h2, acc2 = heatmap_loss(h2, pts2)
-        loss_h = (loss_h1 + loss_h2) * 0.5 * self.heatmap_weight
         zero = descriptor_loss * 0.0
         if self.geo_desc_enabled and active_geo_desc_weight > 0:
             if self.descriptor_loss_mode != 'focal_dual_softmax':
@@ -1231,10 +1227,10 @@ class DescriptorLoss(nn.Module):
         metrics.update(geo_negative_metrics)
         metrics.update(geo_desc_metrics)
         metrics.update(pvgr_metrics)
+        total_loss = descriptor_loss + self.lambda_orphan * orphan_loss + active_geo_desc_weight * geo_desc_loss
         if return_metrics:
-            return (descriptor_loss + self.lambda_orphan * orphan_loss
-                    + active_geo_desc_weight * geo_desc_loss), loss_h, 0.5 * (acc1 + acc2), metrics
-        return descriptor_loss, loss_h, 0.5 * (acc1 + acc2)
+            return total_loss, metrics
+        return total_loss
 
 
 def dual_softmax_loss(X, Y, temp=1, normalize=False):
@@ -1244,20 +1240,3 @@ def dual_softmax_loss(X, Y, temp=1, normalize=False):
         X = X / X.norm(dim=-1, keepdim=True)
         Y = Y / Y.norm(dim=-1, keepdim=True)
     return dual_softmax_loss_from_similarity((X @ Y.t()) * temp)
-
-
-def heatmap_loss(kpts, pts):
-    _, height, width = kpts.shape
-    with torch.no_grad():
-        labels = torch.zeros((1, height, width), dtype=torch.long, device=kpts.device)
-        labels[:, pts[:, 1].long(), pts[:, 0].long()] = 1
-    scores = kpts.reshape(-1)
-    labels = labels.reshape(-1)
-    bce_loss = F.binary_cross_entropy(scores, labels.float(), reduction='none')
-    focal_loss = 0.25 * (1.0 - torch.exp(-bce_loss)).pow(2) * bce_loss
-    with torch.no_grad():
-        predictions = scores > 0.5
-        tp = ((predictions == 1) & (labels == 1)).sum().item()
-        fp = ((predictions == 1) & (labels == 0)).sum().item()
-        precision = tp / (tp + fp) if tp + fp else 0.0
-    return focal_loss.mean(), precision

@@ -5,21 +5,6 @@ from ..utils.misc import NestedTensor, nested_tensor_from_tensor_list
 from .backbone import build_backbone
 from .deformable_transformer import build_deformable_transformer
 
-class BasicLayer(nn.Module):
-	"""
-	  Basic Convolutional Layer: Conv2d -> BatchNorm -> ReLU
-	"""
-	def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1, dilation=1, bias=False):
-		super().__init__()
-		self.layer = nn.Sequential(
-									  nn.Conv2d( in_channels, out_channels, kernel_size, padding = padding, stride=stride, dilation=dilation, bias = bias),
-									  nn.BatchNorm2d(out_channels, affine=False),
-									  nn.ReLU(inplace = False),
-									)
-
-	def forward(self, x):
-	  return self.layer(x)
-
 class RDD_Descriptor(nn.Module):
     def __init__(self, backbone, hidden_dim, num_feature_levels, transformer=None):
         super().__init__()
@@ -27,16 +12,6 @@ class RDD_Descriptor(nn.Module):
         self.hidden_dim = hidden_dim
         self.num_feature_levels = num_feature_levels
         self.use_deformable_transformer = transformer is not None
-
-        matchibility_hidden_dim = max(self.hidden_dim // 2, 64)
-        matchibility_low_dim = max(matchibility_hidden_dim // 2, 32)
-        
-        self.matchibility_head = nn.Sequential(
-										BasicLayer(self.hidden_dim, matchibility_hidden_dim, 1, padding=0),
-										BasicLayer(matchibility_hidden_dim, matchibility_low_dim, 1, padding=0),
-										nn.Conv2d(matchibility_low_dim, 1, 1),
-										nn.Sigmoid()
-									)
 
         if num_feature_levels > 1:
             num_backbone_outs = len(backbone.strides)
@@ -115,10 +90,8 @@ class RDD_Descriptor(nn.Module):
         final_feature = feats[0]
         for feat in feats[1:]:
             final_feature = final_feature + F.interpolate(feat, size=final_feature.shape[-2:], mode='bilinear', align_corners=False)
-        
-        matchibility = self.matchibility_head(final_feature)
-        
-        return final_feature, matchibility
+
+        return final_feature
     
     
 def build_descriptor(config):

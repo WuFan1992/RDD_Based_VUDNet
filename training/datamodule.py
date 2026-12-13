@@ -87,7 +87,8 @@ class CombinedDataModule(pl.LightningDataModule):
 
     # Training / validation datasets -------------------------------------------------
     def _build_train_dataset(self) -> ConcatDataset:
-        indices_root = self.megadepth_root / 'train_data' /'megadepth_indices' / 'scene_info_0.1_0.7'
+        #indices_root = self.megadepth_root / 'train_data' /'megadepth_indices' / 'scene_info_0.1_0.7'   # when train with only one scene
+        indices_root = self.megadepth_root / 'scene_info_thirtyscene'   # when train with thirty scenes
 
         #############################################
         #npz_paths = self._load_train_npz_paths(indices_root)
@@ -104,7 +105,8 @@ class CombinedDataModule(pl.LightningDataModule):
             num_per_scene = 200
 
         def build_split(mode: str) -> ConcatDataset:
-            root = str(self.megadepth_root) + '/MegaDepth_v1'
+            #root = str(self.megadepth_root) + '/MegaDepth_v1'  # # when train with only one scene
+            root = str(self.megadepth_root) + '/thirtysceneData' # when train with thirty scene
             datasets = [
                 MegaDepthDataset(
                     root=root,

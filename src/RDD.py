@@ -48,32 +48,31 @@ class RDD(nn.Module):
             samples = nested_tensor_from_tensor_list(samples)
 
         if getattr(self.detector, 'uses_descriptor_features', False):
-            feats, matchibility = self.descriptor(samples)
+            feats = self.descriptor(samples)
             scoremap = self.detector(feats, samples.tensors.shape[-2:])
             if detector_only:
                 return scoremap
-            return feats, scoremap, matchibility
+            return feats, scoremap
 
         scoremap = self.detector(samples)
         
         if detector_only:
             return scoremap
 
-        feats, matchibility = self.descriptor(samples)
+        feats = self.descriptor(samples)
         
-        return feats, scoremap, matchibility
+        return feats, scoremap
     
     def set_softdetect(self, top_k=4096, scores_th=0.01):
         self.softdetect = SoftDetect(radius=2, top_k=top_k, scores_th=scores_th).to(self.device)
     
     @torch.inference_mode()
-    def filter(self, matchibility):
-        # Filter out keypoints on the border
-        B, _, H, W = matchibility.shape
-        frame = torch.zeros(B, H, W, device=matchibility.device)
+    def filter(self, scoremap):
+        """Suppress the border before dense candidate sampling."""
+        B, _, H, W = scoremap.shape
+        frame = torch.zeros(B, H, W, device=scoremap.device)
         frame[:, self.stride:-self.stride, self.stride:-self.stride] = 1
-        matchibility = matchibility * frame
-        return matchibility
+        return scoremap * frame
     
     @torch.inference_mode()
     def extract(self, x):
@@ -83,7 +82,7 @@ class RDD(nn.Module):
         x, rh1, rw1 = self.preprocess_tensor(x)
         x = x.to(self.device).float()
         B, _, _H1, _W1 = x.shape
-        M1, K1, H1 = self.forward(x)
+        M1, K1 = self.forward(x)
         M1 = F.normalize(M1, dim=1)
         
         keypoints, kptscores, scoredispersitys = self.softdetect(K1, normalized_coordinates=False)
@@ -118,7 +117,7 @@ class RDD(nn.Module):
         else:
             raise ValueError('Unknown model')
     
-        M1, _ = self.descriptor(x)
+        M1 = self.descriptor(x)
         M1 = F.normalize(M1, dim=1)
         
         if mkpts.shape[1] > self.top_k:
@@ -145,7 +144,7 @@ class RDD(nn.Module):
 
         B, _, _H1, _W1 = x.shape
 
-        M1, K1, H1 = self.forward(x)
+        M1, K1 = self.forward(x)
         M1 = F.normalize(M1, dim=1)
         
         keypoints, kptscores, scoredispersitys = self.softdetect(K1, normalized_coordinates=False)
@@ -157,9 +156,11 @@ class RDD(nn.Module):
         
         feats = F.normalize(feats, dim=-1)
         
-        H1 = self.filter(H1)
+        # The dense candidate set uses the detector score map.  The former
+        # descriptor matchibility branch has been removed.
+        K1 = self.filter(K1)
         
-        dense_kpts, dense_scores, inds = self.sample_dense_kpts(H1, n_limit=n_limit)
+        dense_kpts, dense_scores, inds = self.sample_dense_kpts(K1, n_limit=n_limit)
  
         dense_keypoints = to_pixel_coords(dense_kpts, _H1, _W1)
 
@@ -308,5 +309,16 @@ def build(config=None, weights=None, config_file=None):
                 # if keys start with model. remove it
                 if list(state.keys())[0].startswith('model.'):
                     state = {k[len('model.'):]: v for k, v in state.items()}
-        model.load_state_dict(state, strict=True)
+        incompatible = model.load_state_dict(state, strict=False)
+        # Older checkpoints contain only this removed auxiliary head.  Keep
+        # them usable while preserving strict loading for every remaining key.
+        unexpected = [
+            key for key in incompatible.unexpected_keys
+            if not key.startswith('descriptor.matchibility_head.')
+        ]
+        if incompatible.missing_keys or unexpected:
+            raise RuntimeError(
+                'Checkpoint is incompatible with the current RDD architecture: '
+                f'missing={incompatible.missing_keys}, unexpected={unexpected}'
+            )
     return model

@@ -231,14 +231,11 @@ class RDDLightningModule(pl.LightningModule):
         batch: Dict[str, torch.Tensor],
         feats0: torch.Tensor,
         feats1: torch.Tensor,
-        hmap0: torch.Tensor,
-        hmap1: torch.Tensor,
-    ) -> tuple[torch.Tensor, float, float, float]:
+    ) -> tuple[torch.Tensor, float, float]:
         positives_md_coarse = self.warper.spvs_coarse(batch, getattr(self.model, "stride", 4))
 
         loss_items = []
         acc_coarse_items: List[float] = []
-        acc_kp_items: List[float] = []
         match_counts = 0
 
         for idx, positives in enumerate(positives_md_coarse):
@@ -250,9 +247,6 @@ class RDDLightningModule(pl.LightningModule):
 
             pts1 = positives[:, :2].long()
             pts2 = positives[:, 2:].long()
-
-            h1 = hmap0[idx]
-            h2 = hmap1[idx]
 
             m1 = feats0[idx, :, pts1[:, 1], pts1[:, 0]].permute(1, 0)
             m2 = feats1[idx, :, pts2[:, 1], pts2[:, 0]].permute(1, 0)
@@ -268,17 +262,15 @@ class RDDLightningModule(pl.LightningModule):
                 'point_stride': getattr(self.model, 'stride', 4),
             }
 
-            loss_ds, loss_h, acc_kp, orphan_metrics = self.descriptor_loss(
-                m1, m2, h1, h2, pts1, pts2, return_metrics=True,
+            loss_ds, orphan_metrics = self.descriptor_loss(
+                m1, m2, pts1, pts2, return_metrics=True,
                 geometry=geometry, geo_desc_weight=self._current_geo_desc_weight(),
-                # pts1/pts2 are descriptor-map coordinates, whereas hmap is
-                # full image resolution. F must use the descriptor-map sizes
-                # to form meaningful spatial confidence cells.
+                # F/PVGR use descriptor-map sizes to form spatial cells.
                 spatial_size0=(feats0.shape[-1], feats0.shape[-2]),
                 spatial_size1=(feats1.shape[-1], feats1.shape[-2]),
                 pvgr_active=self._pvgr_is_active(),
             )
-            loss_items.append(loss_ds + loss_h)
+            loss_items.append(loss_ds)
             for metric_name, metric_value in orphan_metrics.items():
                 if metric_name not in self._descriptor_debug_metric_names:
                     continue
@@ -288,18 +280,16 @@ class RDDLightningModule(pl.LightningModule):
                 )
 
             acc_coarse_items.append(check_accuracy(m1, m2))
-            acc_kp_items.append(acc_kp)
             match_counts += len(m1)
 
         match_counts /= max(1, len(batch["image0"]))
         if not loss_items:
-            zero = (feats0.sum() + feats1.sum() + hmap0.sum() + hmap1.sum()) * 0.0
-            return zero, 0.0, 0.0, float(match_counts)
+            zero = (feats0.sum() + feats1.sum()) * 0.0
+            return zero, 0.0, float(match_counts)
 
         loss = torch.stack(loss_items).mean()
         acc_coarse = sum(acc_coarse_items) / len(acc_coarse_items)
-        acc_kp = sum(acc_kp_items) / len(acc_kp_items)
-        return loss, acc_coarse, acc_kp, float(match_counts)
+        return loss, acc_coarse, float(match_counts)
 
     def _plot_training_matches(self, batch: Dict[str, torch.Tensor], *, use_model_detector: bool) -> None:
         plots_every = self.hparams.plots_every
@@ -360,8 +350,8 @@ class RDDLightningModule(pl.LightningModule):
                 close_figures(figures)
 
     def _detector_training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int):
-        feats0, scores_map0, _ = self.model(batch["image0"])
-        feats1, scores_map1, _ = self.model(batch["image1"])
+        feats0, scores_map0 = self.model(batch["image0"])
+        feats1, scores_map1 = self.model(batch["image1"])
 
         pred0 = {
                 'descriptor_map': F.interpolate(feats0, size=scores_map0.shape[-2:], mode='bilinear', align_corners=True),
@@ -393,15 +383,13 @@ class RDDLightningModule(pl.LightningModule):
         return loss
 
     def _joint_training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int):
-        feats0, scores_map0, hmap0 = self.model(batch["image0"])
-        feats1, scores_map1, hmap1 = self.model(batch["image1"])
+        feats0, scores_map0 = self.model(batch["image0"])
+        feats1, scores_map1 = self.model(batch["image1"])
 
-        descriptor_loss, acc_coarse, acc_kp, descriptor_matches = self._compute_descriptor_loss_from_outputs(
+        descriptor_loss, acc_coarse, descriptor_matches = self._compute_descriptor_loss_from_outputs(
             batch,
             feats0,
             feats1,
-            hmap0,
-            hmap1,
         )
 
         pred0 = {
@@ -431,7 +419,6 @@ class RDDLightningModule(pl.LightningModule):
         self.log("train/loss_detector", detector_loss, prog_bar=False, on_step=True, on_epoch=True, sync_dist=True)
         self.log("train/lr", self.trainer.optimizers[0].param_groups[0]['lr'], prog_bar=False, on_step=True, on_epoch=False, sync_dist=True)
         self.log("train/acc_coarse", acc_coarse, prog_bar=False, on_step=False, on_epoch=True, sync_dist=True)
-        self.log("train/acc_kp", acc_kp, prog_bar=False, on_step=False, on_epoch=True, sync_dist=True)
         self.log("train/matches_descriptor", descriptor_matches, prog_bar=False, on_step=False, on_epoch=True, sync_dist=True)
         self.log("train/matches_detector", detector_matches, prog_bar=False, on_step=True, on_epoch=True, sync_dist=True)
 
@@ -440,14 +427,12 @@ class RDDLightningModule(pl.LightningModule):
         return loss
 
     def _descriptor_training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int):
-        feats1, _, hmap1 = self.model(batch["image0"])
-        feats2, _, hmap2 = self.model(batch["image1"])
-        loss, acc_coarse, acc_kp, match_counts = self._compute_descriptor_loss_from_outputs(
+        feats1, _ = self.model(batch["image0"])
+        feats2, _ = self.model(batch["image1"])
+        loss, acc_coarse, match_counts = self._compute_descriptor_loss_from_outputs(
             batch,
             feats1,
             feats2,
-            hmap1,
-            hmap2,
         )
 
         self._plot_training_matches(batch, use_model_detector=False)
@@ -455,7 +440,6 @@ class RDDLightningModule(pl.LightningModule):
         self.log("train/loss", loss, prog_bar=True, on_step=True, on_epoch=True, sync_dist=True)
         self.log("train/lr", self.trainer.optimizers[0].param_groups[0]['lr'], prog_bar=False, on_step=True, on_epoch=False, sync_dist=True)
         self.log("train/acc_coarse", acc_coarse, prog_bar=False, on_step=False, on_epoch=True, sync_dist=True)
-        self.log("train/acc_kp", acc_kp, prog_bar=False, on_step=False, on_epoch=True, sync_dist=True)
         self.log("train/matches", float(match_counts), prog_bar=False, on_step=False, on_epoch=True, sync_dist=True)
 
         return loss
