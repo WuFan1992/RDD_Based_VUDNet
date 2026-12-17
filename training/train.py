@@ -214,7 +214,7 @@ def main() -> None:
     warmup_step = math.floor(args.warmup_step / _scaling)
     
     ######## 这里是修改的第一个地方 ##############
-    true_lr = 1e-4
+    #true_lr = 1e-4
     ######################################
     
 

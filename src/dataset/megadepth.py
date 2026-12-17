@@ -44,25 +44,123 @@ class MegaDepthDataset(Dataset):
         self.image_size = image_size
         self.gray = gray
         self.crop_or_scale = crop_or_scale
+        self.npz_path = Path(npz_path)
 
         self.scene_info = dict(np.load(npz_path, allow_pickle=True))
         self.pair_infos = self.scene_info['pair_infos'].copy()
         del self.scene_info['pair_infos']
-        self.pair_infos = [pair_info for pair_info in self.pair_infos if pair_info[1] > min_overlap_score and pair_info[1] < max_overlap_score]
-        if num_per_scene > 0 and len(self.pair_infos) > num_per_scene:
-            indices = np.random.choice(len(self.pair_infos), num_per_scene, replace=False)
-            self.pair_infos = [self.pair_infos[idx] for idx in indices]
-        self.transforms = transforms.Compose([transforms.ToPILImage(),
-                                                  transforms.ToTensor()])
-        
-        
+
         # 兼容 D2 Net 的路径格式
         for idx in range(len(self.scene_info['image_paths'])):
             self.scene_info['image_paths'][idx] = fix_path_from_d2net(self.scene_info['image_paths'][idx])
 
         for idx in range(len(self.scene_info['depth_paths'])):
             self.scene_info['depth_paths'][idx] = fix_path_from_d2net(self.scene_info['depth_paths'][idx])
-            
+
+        # A MegaDepth index can reference assets that are absent from a partial
+        # dataset copy. Filter such pairs once here instead of letting a worker
+        # fail later in __getitem__. The cache ensures each image/depth pair is
+        # checked at most once even when it appears in many pair_infos entries.
+        self._asset_status_cache = {}
+        self.missing_asset_pair_count = 0
+        self.missing_image_file_count = 0
+        self.missing_depth_file_count = 0
+        self.empty_image_file_count = 0
+        self.empty_depth_file_count = 0
+        self.missing_asset_examples = []
+
+        overlap_pairs = [
+            pair_info for pair_info in self.pair_infos
+            if pair_info[1] > min_overlap_score and pair_info[1] < max_overlap_score
+        ]
+        self.pair_infos = self._filter_pairs_with_existing_assets(overlap_pairs)
+
+        if num_per_scene > 0 and len(self.pair_infos) > num_per_scene:
+            indices = np.random.choice(len(self.pair_infos), num_per_scene, replace=False)
+            self.pair_infos = [self.pair_infos[idx] for idx in indices]
+        self.transforms = transforms.Compose([transforms.ToPILImage(),
+                                                  transforms.ToTensor()])
+
+    def _resolve_asset_path(self, relative_path):
+        """Resolve an index entry exactly as recover_pair will resolve it."""
+        if relative_path is None:
+            return None
+        try:
+            path = Path(str(relative_path))
+        except (TypeError, ValueError):
+            return None
+        return path if path.is_absolute() else self.data_path / path
+
+    def _view_assets_exist(self, view_idx):
+        """Return whether the image and depth asset for one view are usable.
+
+        ``Path.is_file()`` alone is insufficient for MegaDepth copies: an
+        interrupted transfer can leave a zero-byte JPEG/HDF5 file behind.  Such
+        a file exists, but PIL/h5py will fail later in a DataLoader worker and
+        terminate the entire DDP job.  Treat zero-byte files as unavailable
+        while filtering pair_infos, before workers start reading samples.
+        """
+        view_idx = int(view_idx)
+        cached = self._asset_status_cache.get(view_idx)
+        if cached is not None:
+            return cached
+
+        image_path = self._resolve_asset_path(self.scene_info['image_paths'][view_idx])
+        depth_path = self._resolve_asset_path(self.scene_info['depth_paths'][view_idx])
+        image_exists, image_empty = self._is_nonempty_file(image_path)
+        depth_exists, depth_empty = self._is_nonempty_file(depth_path)
+
+        if not image_exists:
+            if image_empty:
+                self.empty_image_file_count += 1
+            else:
+                self.missing_image_file_count += 1
+        if not depth_exists:
+            if depth_empty:
+                self.empty_depth_file_count += 1
+            else:
+                self.missing_depth_file_count += 1
+        if not image_exists or not depth_exists:
+            if len(self.missing_asset_examples) < 3:
+                self.missing_asset_examples.append({
+                    'image': str(image_path) if image_path is not None else '<invalid image path>',
+                    'depth': str(depth_path) if depth_path is not None else '<invalid depth path>',
+                    'reason': (
+                        'empty image file' if image_empty else
+                        'empty depth file' if depth_empty else
+                        'missing image or depth file'
+                    ),
+                })
+
+        exists = bool(image_exists and depth_exists)
+        self._asset_status_cache[view_idx] = exists
+        return exists
+
+    @staticmethod
+    def _is_nonempty_file(path):
+        """Return (usable, empty) without propagating filesystem errors."""
+        if path is None:
+            return False, False
+        try:
+            if not path.is_file():
+                return False, False
+            size = path.stat().st_size
+            return size > 0, size == 0
+        except OSError:
+            # A broken symlink, permission issue, or transient I/O failure is
+            # unsafe to send to a DataLoader worker.  Skip it like a missing file.
+            return False, False
+
+    def _filter_pairs_with_existing_assets(self, pair_infos):
+        valid_pairs = []
+        for pair_info in pair_infos:
+            (idx0, idx1), _, _ = pair_info
+            if self._view_assets_exist(idx0) and self._view_assets_exist(idx1):
+                valid_pairs.append(pair_info)
+            else:
+                self.missing_asset_pair_count += 1
+        return valid_pairs
+
     def __len__(self):
         return len(self.pair_infos)
 

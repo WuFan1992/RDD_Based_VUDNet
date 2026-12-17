@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 from src.utils.misc import flattenList
 import pytorch_lightning as pl
 import torch
@@ -18,12 +18,8 @@ from src.dataset import warper
 from training.losses.detector_loss import DetectorLoss, compute_correspondence
 from training.losses.descriptor_loss import DescriptorLoss
 from training.utils import check_accuracy, compute_symmetrical_epipolar_errors, aggregate_metrics, compute_pose_errors
-from training.plotting import (
-    make_matching_figures,
-    close_figures,
-)
 import numpy as np
-from src.utils.comm import gather, all_gather
+from src.utils.comm import all_gather
 
 
 class RDDLightningModule(pl.LightningModule):
@@ -43,7 +39,6 @@ class RDDLightningModule(pl.LightningModule):
         warmup_step: int = 1000,
         warmup_type: str = 'linear',
         warmup_ratio: float = 0.,
-        plots_every: int = 50,
     ) -> None:
         super().__init__()
         if stage not in {"descriptor", "detector"}:
@@ -62,7 +57,6 @@ class RDDLightningModule(pl.LightningModule):
                 "warmup_step": warmup_step,
                 "warmup_type": warmup_type,
                 "warmup_ratio": warmup_ratio,
-                "plots_every": plots_every,
             }
         )
 
@@ -131,7 +125,6 @@ class RDDLightningModule(pl.LightningModule):
         ) if stage == "descriptor" or self.joint_training else None
         self.warper = warper if stage == "descriptor" or self.joint_training else None
         self.validation_helper: Optional[RDD_helper] = None
-        self.n_vals_plot = 32
         self._descriptor_debug_metric_names = {
             'loss_dual_softmax', 'loss_circle', 'loss_orphan',
             'active_orphan_fraction',
@@ -183,8 +176,8 @@ class RDDLightningModule(pl.LightningModule):
         optimizer = optim.AdamW(params, lr=self.hparams.lr, weight_decay=self.hparams.weight_decay)
         
         ########## 这里是我修改的第二个地方#######################
-        #scheduler = MultiStepLR(optimizer, milestones=self.hparams.milestones, gamma=self.hparams.gamma_steplr)
-        scheduler = StepLR(optimizer, step_size=2000, gamma=self.hparams.gamma_steplr)
+        scheduler = MultiStepLR(optimizer, milestones=self.hparams.milestones, gamma=self.hparams.gamma_steplr)
+        #scheduler = StepLR(optimizer, step_size=2000, gamma=self.hparams.gamma_steplr)
         ###########################################################
         
         return {
@@ -291,64 +284,6 @@ class RDDLightningModule(pl.LightningModule):
         acc_coarse = sum(acc_coarse_items) / len(acc_coarse_items)
         return loss, acc_coarse, float(match_counts)
 
-    def _plot_training_matches(self, batch: Dict[str, torch.Tensor], *, use_model_detector: bool) -> None:
-        plots_every = self.hparams.plots_every
-        if plots_every <= 0 or (self.global_step % plots_every != 0):
-            return
-
-        backbone = self.model.module if hasattr(self.model, "module") else self.model
-        if self.validation_helper is None:
-            self.validation_helper = RDD_helper(backbone)
-        else:
-            self.validation_helper.RDD = backbone
-
-        match_fn = self.validation_helper.match if use_model_detector else self.validation_helper.match_3rd_party
-
-        m_bids_list: List[torch.Tensor] = []
-        mkpts0_list: List[torch.Tensor] = []
-        mkpts1_list: List[torch.Tensor] = []
-        mconf_list: List[torch.Tensor] = []
-
-        with torch.inference_mode():
-            num_samples = batch['image0'].shape[0]
-
-            for idx in range(num_samples):
-                image0 = batch["image0"][idx].detach().cpu()
-                image1 = batch["image1"][idx].detach().cpu()
-                img0_rgb = (image0.permute(1, 2, 0).clamp(0, 1).numpy() * 255.0).astype("uint8")
-                img1_rgb = (image1.permute(1, 2, 0).clamp(0, 1).numpy() * 255.0).astype("uint8")
-
-                mkpts0, mkpts1, conf = match_fn(
-                    img0_rgb[..., ::-1].copy(),
-                    img1_rgb[..., ::-1].copy(),
-                    thr=0.01,
-                    resize=None,
-                )
-
-                if self.trainer.global_rank == 0:
-                    m_bids_list.append(torch.full((len(mkpts0),), idx, dtype=torch.long))
-                    mkpts0_list.append(torch.from_numpy(mkpts0))
-                    mkpts1_list.append(torch.from_numpy(mkpts1))
-                    mconf_list.append(torch.from_numpy(conf))
-
-        if self.trainer.global_rank == 0 and m_bids_list:
-            device = next(backbone.parameters()).device
-            batch.update({
-                'm_bids': torch.cat(m_bids_list, dim=0).to(device),
-                'mkpts0': torch.cat(mkpts0_list, dim=0).to(device),
-                'mkpts1': torch.cat(mkpts1_list, dim=0).to(device),
-                'mconf': torch.cat(mconf_list, dim=0).to(device),
-            })
-
-            if 'm_bids' in batch:
-                compute_symmetrical_epipolar_errors(batch)
-                figures = make_matching_figures(batch, 'evaluation')
-
-                for k, v in figures.items():
-                    self.logger.experiment.add_figure(f'train_match/{k}', v, self.global_step, close=True)
-
-                close_figures(figures)
-
     def _detector_training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int):
         feats0, scores_map0 = self.model(batch["image0"])
         feats1, scores_map1 = self.model(batch["image1"])
@@ -377,8 +312,6 @@ class RDDLightningModule(pl.LightningModule):
         self.log("train/loss", loss, prog_bar=True, on_step=True, on_epoch=True, sync_dist=True)
         self.log("train/matches", matches, prog_bar=False, on_step=True, on_epoch=True, sync_dist=True)
         self.log("train/lr", self.trainer.optimizers[0].param_groups[0]['lr'], prog_bar=False, on_step=True, on_epoch=False, sync_dist=True)
-        # Optional plotting (same behaviour as descriptor step)
-        self._plot_training_matches(batch, use_model_detector=True)
 
         return loss
 
@@ -422,8 +355,6 @@ class RDDLightningModule(pl.LightningModule):
         self.log("train/matches_descriptor", descriptor_matches, prog_bar=False, on_step=False, on_epoch=True, sync_dist=True)
         self.log("train/matches_detector", detector_matches, prog_bar=False, on_step=True, on_epoch=True, sync_dist=True)
 
-        self._plot_training_matches(batch, use_model_detector=True)
-
         return loss
 
     def _descriptor_training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int):
@@ -434,8 +365,6 @@ class RDDLightningModule(pl.LightningModule):
             feats1,
             feats2,
         )
-
-        self._plot_training_matches(batch, use_model_detector=False)
 
         self.log("train/loss", loss, prog_bar=True, on_step=True, on_epoch=True, sync_dist=True)
         self.log("train/lr", self.trainer.optimizers[0].param_groups[0]['lr'], prog_bar=False, on_step=True, on_epoch=False, sync_dist=True)
@@ -523,20 +452,9 @@ class RDDLightningModule(pl.LightningModule):
         self._val_inference(batch)
         
         ret_dict, _ = self._compute_metrics(batch)
-        
-        val_plot_interval = max(self.trainer.num_val_batches[0] // self.n_vals_plot, 1)
-        figures = {'evaluation': []}
-        if batch_idx % val_plot_interval == 0:
-            figures = make_matching_figures(batch, mode='evaluation')
-        
-        preds = {
-            **ret_dict,
-            'figures': figures,
-        }
-        close_figures(figures)
-                
-        self.validation_step_outputs.append(preds)
-        return preds
+
+        self.validation_step_outputs.append(ret_dict)
+        return ret_dict
 
     def on_validation_epoch_end(self):
         if self.stage == 'detector':
@@ -564,24 +482,11 @@ class RDDLightningModule(pl.LightningModule):
             for thr in [5, 10, 20]:
                 multi_val_metrics[f'auc@{thr}'].append(val_metrics_4tb[f'auc@{thr}'])
 
-            # 2. figures
-            _figures = [o['figures'] for o in outputs]
-            figures = {k: flattenList(gather(flattenList([_me[k] for _me in _figures]))) for k in _figures[0]}
-
             # tensorboard records only on rank 0
             if self.trainer.global_rank == 0:
 
                 for k, v in val_metrics_4tb.items():
                     self.logger.experiment.add_scalar(f"metrics_{valset_idx}/{k}", v, global_step=cur_epoch)
-                
-                for k, v in figures.items():
-                    if self.trainer.global_rank == 0:
-                        for plot_idx, fig in enumerate(v):
-                            self.logger.experiment.add_figure(
-                                f'val_match_{valset_idx}/{k}/pair-{plot_idx}', fig, cur_epoch, close=True)
-                
-                # Close all validation figures to prevent memory leaks
-                close_figures(figures)
 
         for thr in [5, 10, 20]:
             # log on all ranks for ModelCheckpoint callback to work properly

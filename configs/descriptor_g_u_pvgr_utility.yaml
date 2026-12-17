@@ -3,7 +3,7 @@
 # objective, matcher, or inference behaviour is changed.
 RDD:
   DESCRIPTOR:
-    BACKBONE: mobilenet_v3_large
+    BACKBONE: resnet_50
     USE_22K: false
     USE_DEFORMABLE_TRANSFORMER: false
     NUM_FEATURE_LEVELS: 5
