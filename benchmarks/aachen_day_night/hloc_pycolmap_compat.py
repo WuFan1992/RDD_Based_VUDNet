@@ -241,6 +241,7 @@ def triangulate_main(
     features: Union[str, Path],
     matches: Union[str, Path],
     max_error: float = 4.0,
+    low_memory: bool = False,
 ) -> pycolmap.Reconstruction:
     """Build the RDD reference model while retaining the official camera poses."""
     sfm_dir = Path(sfm_dir)
@@ -258,14 +259,43 @@ def triangulate_main(
     import_matches(image_ids, database_path, pairs, matches)
     geometric_verification(image_ids, reference, database_path, features, pairs, matches, max_error)
 
+    options = pycolmap.IncrementalPipelineOptions()
+    if low_memory:
+        # Aachen has millions of observations.  The final global BA creates a
+        # very large Ceres problem even though all reference camera poses are
+        # known.  The individual-image triangulation above remains active;
+        # only this optional global refine/retriangulate cycle is skipped.
+        options.ba_global_max_refinements = 0
+        options.ba_global_max_num_iterations = 0
+        options.ba_refine_focal_length = False
+        options.ba_refine_principal_point = False
+        options.ba_refine_extra_params = False
+        options.extract_colors = False
+        options.num_threads = 1
+        logger.warning(
+            "Low-memory triangulation: skipping final global BA. "
+            "Use only when full triangulation exceeds available RAM."
+        )
+
     logger.info("Triangulating the RDD reference model...")
-    reconstruction = pycolmap.triangulate_points(
-        reference,
-        str(database_path),
-        str(image_dir),
-        str(sfm_dir),
-        clear_points=True,
-    )
+    try:
+        reconstruction = pycolmap.triangulate_points(
+            reference,
+            str(database_path),
+            str(image_dir),
+            str(sfm_dir),
+            clear_points=True,
+            options=options,
+            refine_intrinsics=False,
+        )
+    except MemoryError as exc:
+        if not low_memory:
+            raise MemoryError(
+                "COLMAP exhausted RAM during Aachen's final global bundle adjustment. "
+                "Re-run with --triangulation-mode low-memory, or run the default "
+                "full mode on a high-memory node for the paper-comparable model."
+            ) from exc
+        raise
     logger.info("Finished RDD triangulation:\n%s", reconstruction.summary())
     return reconstruction
 

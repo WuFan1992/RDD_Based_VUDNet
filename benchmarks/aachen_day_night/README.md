@@ -98,6 +98,13 @@ resumed. A complete reference model is also reused automatically; pass
 Use the same `resize`, `max-keypoints`, matching threshold, retrieval
 count, PnP threshold, and dataset version for every compared method.
 
+If the final COLMAP global bundle adjustment raises `MemoryError: bad
+allocation`, use `--triangulation-mode low-memory`.  It preserves the known
+reference camera poses and triangulates RDD tracks but skips only the final
+global BA/retriangulation cycle.  It is a practical fallback for a local
+machine, not a replacement for the default `full` mode when reporting
+paper-comparable results; run the default full mode on a high-memory node.
+
 ## Outputs and official evaluation
 
 The final pose file has the form:

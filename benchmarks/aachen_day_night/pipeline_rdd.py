@@ -67,6 +67,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-covis", type=int, default=20, help="Database covisibility neighbours for RDD triangulation.")
     parser.add_argument("--num-loc", type=int, default=50, help="NetVLAD database retrievals per query.")
     parser.add_argument("--pnp-ransac-threshold", type=float, default=12.0)
+    parser.add_argument(
+        "--triangulation-mode",
+        choices=("full", "low-memory"),
+        default="full",
+        help=(
+            "'full' runs COLMAP's final global bundle adjustment (paper-comparable, "
+            "but memory intensive); 'low-memory' skips that global BA."
+        ),
+    )
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument(
         "--retrieval-pairs",
@@ -164,7 +173,13 @@ def run(args: argparse.Namespace) -> Path:
         print(f"Reusing completed RDD reference model: {reference_sfm}")
     else:
         hloc_pycolmap_compat.triangulate_main(
-            reference_sfm, sift_sfm, images, sfm_pairs, features, sfm_matches
+            reference_sfm,
+            sift_sfm,
+            images,
+            sfm_pairs,
+            features,
+            sfm_matches,
+            low_memory=args.triangulation_mode == "low-memory",
         )
 
     if args.retrieval_pairs is None:
@@ -213,6 +228,7 @@ def run(args: argparse.Namespace) -> Path:
         "num_covis": args.num_covis,
         "num_loc": args.num_loc,
         "pnp_ransac_threshold": args.pnp_ransac_threshold,
+        "triangulation_mode": args.triangulation_mode,
         "reference_model_reused": reused_reference_model,
         "note": "Aachen v1.1 query ground truth is private; submit submission_file to the Visual Localization Benchmark for official scores.",
     }
