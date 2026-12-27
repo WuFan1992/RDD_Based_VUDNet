@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download the HPatches *sequence* release required by evaluate_rdd_hpatches.py.
+# Download the HPatches *sequence* release required by evaluate_posa_hpatches.py.
 # This is intentionally not run automatically: the archive is large and should
 # normally be downloaded directly onto the storage volume used for evaluation.
 set -euo pipefail

@@ -1,11 +1,10 @@
 # E: B plus geometry-guided redistribution of easy-negative gradients.
 # GT geometry is detached and only selects the receivers among hard negatives;
 # it never adds a positive-confidence loss and does not enable method D.
-RDD:
+POSA:
   DESCRIPTOR:
     BACKBONE: mobilenet_v3_large
     USE_22K: false
-    USE_DEFORMABLE_TRANSFORMER: false
     NUM_FEATURE_LEVELS: 5
     PRETRAIN_BACKBONE: true
     LAMBDA_ORPHAN: 1.0

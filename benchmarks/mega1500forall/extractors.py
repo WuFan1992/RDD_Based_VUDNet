@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[2]
 THIRD = ROOT / "third_party"
-METHODS = ("disk", "xfeat", "superpoint", "aliked", "rdd", "ripe", "ripepp", "traqpoint", "dedodev2", "upal", "ours")
+METHODS = ("disk", "xfeat", "superpoint", "aliked", "rdd", "ripe", "ripepp", "traqpoint", "dedodev2", "upal", "posa", "ours")
 
 
 def require(path, label):
@@ -54,16 +54,20 @@ def defaults(method):
         "traqpoint": THIRD / "weights/traqpoint/traqpoint_best.pth",
         "dedodev2": THIRD / "weights/dedode/dedode_detector_L_v2.pth",
         "upal": THIRD / "upal_official/weights/upal.tar",
+        "posa": ROOT / "checkpoints/rdd-epoch=00-auc@10=0.589.ckpt",
         "ours": ROOT / "checkpoints/rdd-epoch=00-auc@10=0.589.ckpt",
     }
     return paths[method]
 
 
-def rdd_model(method, weights, config_path, device, topk):
+def local_model(method, weights, config_path, device, topk):
     with repo(THIRD / "rdd_official" if method == "rdd" else ROOT):
-        from src.RDD import _resolve_build_config, build
+        if method == "rdd":
+            from src.RDD import _resolve_build_config, build
+        else:
+            from src.PosA import _resolve_build_config, build
         config = config_path
-        if config is None and method == "ours":
+        if config is None and method in {"ours", "posa"}:
             state = torch.load(weights, map_location="cpu", weights_only=True)
             config = state.get("hyper_parameters", {}).get("model_config")
             del state
@@ -78,8 +82,8 @@ def rdd_model(method, weights, config_path, device, topk):
 
 
 def build_extractor(method, weight, second_weight, config_path, device, topk):
-    if method in {"rdd", "ours"}:
-        return rdd_model(method, weight, config_path, device, topk)
+    if method in {"rdd", "ours", "posa"}:
+        return local_model(method, weight, config_path, device, topk)
     if method == "disk":
         from kornia.feature import DISK
         model = DISK().to(device)
@@ -207,7 +211,7 @@ class PairMatcher:
             raise ValueError(f"Resized image is too small: original {(width, height)}, target {size}")
         # mega_1500 -> RDD_helper.parse_input uses cv2's BGR ordering. Keep it
         # for the RDD family; official external models consume RGB.
-        rgb_or_bgr = image if self.method in {"rdd", "ours"} else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        rgb_or_bgr = image if self.method in {"rdd", "ours", "posa"} else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         x = torch.from_numpy(np.ascontiguousarray(rgb_or_bgr)).permute(2, 0, 1).unsqueeze(0).float() / 255.0
         x = kornia.geometry.transform.resize(x, size, side="long", antialias=True, align_corners=None, interpolation="bilinear")
         scale = torch.tensor([x.shape[-1] / width, x.shape[-2] / height], device=self.device)
@@ -231,7 +235,7 @@ class PairMatcher:
             raise ValueError("Extractor returned non-finite keypoints or descriptors; refusing to score this pair.")
         # Equivalent to RDD for its L2-normalized descriptors. Normalizing all
         # other models also makes the common matching policy well defined.
-        if self.method in {"rdd", "ours"}:
+        if self.method in {"rdd", "ours", "posa"}:
             d0, d1 = d0.float(), d1.float()
         else:
             d0 = F.normalize(d0.float(), dim=-1)

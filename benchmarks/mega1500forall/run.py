@@ -75,8 +75,8 @@ def parse_args():
         parser.error("--matching-threshold must be in [0,1].")
     if args.inverse_temperature <= 0 or not -1 <= args.mnn_threshold <= 1:
         parser.error("--inverse-temperature must be positive and --mnn-threshold must be in [-1,1].")
-    if args.config is not None and args.model != "ours":
-        parser.error("--config is only used for --model ours.")
+    if args.config is not None and args.model not in {"ours", "posa"}:
+        parser.error("--config is only used for --model posa/ours.")
     return args
 
 
@@ -113,8 +113,8 @@ def main():
         "dual_softmax_threshold": args.matching_threshold,
         "inverse_temperature": args.inverse_temperature,
         "mnn_cosine_threshold": args.mnn_threshold,
-        "normalization": "RDD/ours use native normalized descriptors; others L2 normalized before matching",
-        "color_order": "BGR for RDD/ours (project mega_1500 convention), RGB for other models",
+        "normalization": "RDD/PosA use native normalized descriptors; others L2 normalized before matching",
+        "color_order": "BGR for RDD/PosA (project mega_1500 convention), RGB for other models",
         "resize_actual": args.resize,
         "device": str(device),
         "python_version": sys.version.split()[0],

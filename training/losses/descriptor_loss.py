@@ -1231,12 +1231,3 @@ class DescriptorLoss(nn.Module):
         if return_metrics:
             return total_loss, metrics
         return total_loss
-
-
-def dual_softmax_loss(X, Y, temp=1, normalize=False):
-    if X.size() != Y.size() or X.dim() != 2 or Y.dim() != 2:
-        raise RuntimeError('Error: X and Y shapes must match and be 2D matrices')
-    if normalize:
-        X = X / X.norm(dim=-1, keepdim=True)
-        Y = Y / Y.norm(dim=-1, keepdim=True)
-    return dual_softmax_loss_from_similarity((X @ Y.t()) * temp)

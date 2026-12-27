@@ -1,11 +1,10 @@
 # G / PVGR: B plus sparse pose-validated recovery of uniformly weak grids.
 # The matcher and detector objectives are unchanged; PVGR affects only the
 # descriptor-stage reduction of original GT positives after a two-epoch warm-up.
-RDD:
+POSA:
   DESCRIPTOR:
     BACKBONE: mobilenet_v3_large
     USE_22K: false
-    USE_DEFORMABLE_TRANSFORMER: false
     NUM_FEATURE_LEVELS: 5
     PRETRAIN_BACKBONE: true
     LAMBDA_ORPHAN: 1.0

@@ -3,15 +3,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from ..utils.misc import NestedTensor, nested_tensor_from_tensor_list
 from .backbone import build_backbone
-from .deformable_transformer import build_deformable_transformer
 
-class RDD_Descriptor(nn.Module):
-    def __init__(self, backbone, hidden_dim, num_feature_levels, transformer=None):
+class PosADescriptor(nn.Module):
+    def __init__(self, backbone, hidden_dim, num_feature_levels):
         super().__init__()
-        self.transformer = transformer
         self.hidden_dim = hidden_dim
         self.num_feature_levels = num_feature_levels
-        self.use_deformable_transformer = transformer is not None
 
         if num_feature_levels > 1:
             num_backbone_outs = len(backbone.strides)
@@ -46,16 +43,12 @@ class RDD_Descriptor(nn.Module):
         if not isinstance(samples, NestedTensor):
             samples = nested_tensor_from_tensor_list(samples)
         
-        features, pos = self.backbone(samples)
+        features = self.backbone(samples)
 
         srcs = []
-        masks = []
         for l, feat in enumerate(features):
-            src, mask = feat.decompose()
-            if mask is None:
-                mask = torch.zeros((src.shape[0], src.shape[-2], src.shape[-1]), dtype=torch.bool, device=src.device)
+            src, _ = feat.decompose()
             srcs.append(self.input_proj[l](src))
-            masks.append(mask)
         if self.num_feature_levels > len(srcs):
             _len_srcs = len(srcs)
             for l in range(_len_srcs, self.num_feature_levels):
@@ -63,32 +56,10 @@ class RDD_Descriptor(nn.Module):
                     src = self.input_proj[l](features[-1].tensors)
                 else:
                     src = self.input_proj[l](srcs[-1])
-                m = samples.mask
-                if m is None:
-                    m = torch.zeros((src.shape[0], src.shape[-2], src.shape[-1]), dtype=torch.bool, device=src.device)
-                mask = F.interpolate(m[None].float(), size=src.shape[-2:]).to(torch.bool)[0]
-                pos_l = self.backbone[1](NestedTensor(src, mask)).to(src.dtype)
                 srcs.append(src)
-                masks.append(mask)
-                pos.append(pos_l)
-        
-        if self.use_deformable_transformer:
-            flatten_feats, spatial_shapes, level_start_index = self.transformer(srcs, masks, pos)
-            feats = []
-            level_start_index = torch.cat((
-                level_start_index,
-                torch.tensor([flatten_feats.shape[1]], device=level_start_index.device),
-            ))
-            for i, shape in enumerate(spatial_shapes):
-                assert len(shape) == 2
-                temp = flatten_feats[:, level_start_index[i]: level_start_index[i + 1], :]
-                feats.append(temp.transpose(1, 2).view(-1, self.hidden_dim, *shape))
-        else:
-            # ConvNeXt-only baseline: use projected backbone features directly.
-            feats = srcs
 
-        final_feature = feats[0]
-        for feat in feats[1:]:
+        final_feature = srcs[0]
+        for feat in srcs[1:]:
             final_feature = final_feature + F.interpolate(feat, size=final_feature.shape[-2:], mode='bilinear', align_corners=False)
 
         return final_feature
@@ -96,12 +67,12 @@ class RDD_Descriptor(nn.Module):
     
 def build_descriptor(config):
     backbone = build_backbone(config)
-    transformer = None
-    if config.get('use_deformable_transformer', True):
-        transformer = build_deformable_transformer(config)
-    return RDD_Descriptor(
+    return PosADescriptor(
         backbone,
-        hidden_dim=config['d_model'],
+        hidden_dim=config['feature_dim'],
         num_feature_levels=config['num_feature_levels'],
-        transformer=transformer,
     )
+
+
+# Historical import alias; module and parameter names in checkpoints are unchanged.
+RDD_Descriptor = PosADescriptor

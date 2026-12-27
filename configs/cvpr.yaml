@@ -1,8 +1,7 @@
-RDD:
+POSA:
   DESCRIPTOR:
     BACKBONE: mobilenet_v3_large
     USE_22K: false
-    USE_DEFORMABLE_TRANSFORMER: false
     NUM_FEATURE_LEVELS: 5
     PRETRAIN_BACKBONE: true
     LAMBDA_ORPHAN: 1.0

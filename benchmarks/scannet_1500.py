@@ -6,8 +6,8 @@ from PIL import Image
 from tqdm import tqdm
 import cv2
 import argparse
-from src.RDD_helper import RDD_helper
-from src.RDD import build
+from src.PosA_helper import PosAHelper
+from src.PosA import build
 import matplotlib.pyplot as plt
 import matplotlib
 import os
@@ -150,9 +150,7 @@ class ScanNetPoseMNNBenchmark:
                 w0, h0 = 640, 480
                 w1, h1 = 640, 480
             
-                if method == 'dense':
-                    kpts0, kpts1, conf = model_helper.match_dense(im_A, im_B, thr=0.01, resize=None)
-                elif method == 'lightglue':
+                if method == 'lightglue':
                     kpts0, kpts1, conf = model_helper.match_lg(im_A, im_B, thr=0.01, resize=None)
                 elif method == 'sparse':
                     kpts0, kpts1, conf = model_helper.match(im_A, im_B, thr=0.01, resize=None)
@@ -232,7 +230,7 @@ def parse_arguments():
 
     parser.add_argument("--plot", action="store_true", help="Whether to plot the results.")
 
-    parser.add_argument("--method", type=str, default="sparse", help="Method for matching.")
+    parser.add_argument("--method", choices=("sparse", "lightglue", "aliked"), default="sparse", help="Method for matching.")
 
     parser.add_argument("--pose_estimator", type=str, default="opencv", choices=["opencv", "poselib"], help="Pose estimator backend.")
 
@@ -253,9 +251,9 @@ if __name__ == "__main__":
     model.to(device)
     benchmark = ScanNetPoseMNNBenchmark(data_root=args.data_root)
     model.eval()
-    model_helper = RDD_helper(model)
+    model_helper = PosAHelper(model)
     with torch.no_grad():
         method = args.method
-        out = benchmark.benchmark(model_helper, model_name='RDD', plot_every_iter=1, plot=args.plot, method=method, pose_estimator=args.pose_estimator)
-        with open(f'outputs/scannet/RDD_{method}_{args.pose_estimator}.txt', 'w') as f:
+        out = benchmark.benchmark(model_helper, model_name='PosA', plot_every_iter=1, plot=args.plot, method=method, pose_estimator=args.pose_estimator)
+        with open(f'outputs/scannet/PosA_{method}_{args.pose_estimator}.txt', 'w') as f:
             f.write(str(out))

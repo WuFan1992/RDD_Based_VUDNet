@@ -11,9 +11,8 @@ from pytorch_lightning.loggers import TensorBoardLogger
 from pytorch_lightning.strategies import DDPStrategy
 import math
 from training.datamodule import CombinedDataModule
-from training.lightning_module import RDDLightningModule
-from src.config.default import get_cfg_defaults
-from src.utils.misc import lower_config
+from training.lightning_module import PosALightningModule
+from src.PosA import _resolve_build_config
 
 
 """
@@ -31,7 +30,7 @@ class ResampleDataCallback(pl.Callback):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Lightning-based RDD training pipeline.")
+    parser = argparse.ArgumentParser(description="Lightning-based PosA training pipeline.")
 
     parser.add_argument('--megadepth_root_path', type=Path, default=Path('./datasets'),
                         help='Path to the MegaDepth dataset root directory.')
@@ -55,7 +54,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--ckpt_save_path', type=Path, default=Path('./runs/'),
                         help='Directory to save checkpoints and logs.')
     parser.add_argument('--config', type=Path, default=None,
-                        help='Optional YAML config override for the RDD model definition.')
+                        help='Optional YAML config override for the PosA model definition.')
 
     parser.add_argument('--batch_size', type=int, default=4, help='Batch size per GPU.')
     parser.add_argument('--num_workers', type=int, default=8, help='DataLoader worker count.')
@@ -141,7 +140,7 @@ def build_stage_logger_and_checkpoint(ckpt_root: Path, stage: str) -> tuple[Tens
     logger = TensorBoardLogger(str(ckpt_root), name=stage)
     checkpoint = ModelCheckpoint(
         dirpath=str(Path(logger.log_dir) / 'checkpoints'),
-        filename='rdd-{epoch:02d}-{auc@10:.3f}',
+        filename='posa-{epoch:02d}-{auc@10:.3f}',
         monitor='auc@10',
         mode='max',
         save_top_k=5,
@@ -168,17 +167,15 @@ def load_model_config_from_checkpoint(checkpoint_path: Optional[Path]) -> Option
 
 
 def resolve_model_config(args: argparse.Namespace) -> dict:
-    cfg = get_cfg_defaults()
     if args.config is not None:
-        cfg.merge_from_file(str(args.config))
-        return lower_config(cfg)['rdd']
+        return _resolve_build_config(config=args.config)
 
     for checkpoint_path in (args.resume_detector, args.detector_from, args.resume_descriptor):
         model_config = load_model_config_from_checkpoint(checkpoint_path)
         if model_config is not None:
-            return model_config
+            return _resolve_build_config(config=model_config)
 
-    return lower_config(cfg)['rdd']
+    return _resolve_build_config()
 
 
 def main() -> None: 
@@ -189,6 +186,8 @@ def main() -> None:
 
     pl.seed_everything(args.seed, workers=True)
     model_config = resolve_model_config(args)
+    if args.resume_descriptor is not None or args.resume_detector is not None:
+        model_config['descriptor']['pretrain_backbone'] = False
     joint_training = model_config.get('detector', {}).get('joint_training', False)
     if joint_training:
         args.train_detector = True
@@ -219,7 +218,7 @@ def main() -> None:
     
 
     if not args.train_detector:
-        descriptor_module = RDDLightningModule(
+        descriptor_module = PosALightningModule(
             stage='descriptor',
             lr=true_lr,
             lr_step_size=args.lr_step_size,
@@ -267,10 +266,10 @@ def main() -> None:
 
     if args.train_detector:
         init_weights = args.detector_from or descriptor_best
-        if init_weights is None and not joint_training:
+        if init_weights is None and args.resume_detector is None and not joint_training:
             raise ValueError("Detector stage requested but no descriptor weights were provided. "
                              "Train the descriptor stage first or pass --detector_from <ckpt>.")
-        detector_module = RDDLightningModule(
+        detector_module = PosALightningModule(
             stage='detector',
             lr=true_lr,
             lr_step_size=args.lr_step_size,

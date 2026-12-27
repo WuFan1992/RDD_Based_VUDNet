@@ -496,11 +496,9 @@ def compute_correspondence(
             
             p0 = kpts0_wh[:, [1, 0]].cpu().detach().numpy()
             img_kpts0 = plot_keypoints(image0, p0, radius=5, color=(255, 0, 0))
-            # display_image_in_actual_size(img_kpts0)
 
             p1 = kpts1_wh[:, [1, 0]].cpu().detach().numpy()
             img_kpts1 = plot_keypoints(image1, p1, radius=5, color=(255, 0, 0))
-            # display_image_in_actual_size(img_kpts1)
 
             p01 = kpts01_wh[:, [1, 0]].cpu().detach().numpy()
             img_kpts01 = plot_keypoints(img_kpts1, p01, radius=5, color=(0, 255, 0))

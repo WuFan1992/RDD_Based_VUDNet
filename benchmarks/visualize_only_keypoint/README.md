@@ -2,6 +2,8 @@
 
 在项目根目录执行以下命令。输出图像保留输入图像的原始分辨率，默认使用红色圆点；不进行图像匹配、几何估计或位姿估计。若模型的官方接口同时计算描述子，本工具会调用该接口，但只绘制关键点。
 
+`--method posa` 用于 PosA；旧命令 `--method ours` 仍然可用。
+
 ## 一次运行所有方法
 
 ```cmd
@@ -36,7 +38,7 @@ python -m benchmarks.visualize_only_keypoint.visualize --method superpoint --ima
 | RIPE | `third_party/weights/ripe/ripe_weights.pth` |
 | RIPE++ | `third_party/weights/ripepp/ripe++.ckpt` |
 | TraqPoint | `third_party/weights/traqpoint/traqpoint_best.pth`；还需要 `third_party/traqpoint_official/third_party/dinov3_convnext_base_pretrain_lvd1689m-801f2ba9.pth` |
-| 你的模型 | `checkpoints/rdd-epoch=00-auc@10=0.589.ckpt` |
+| PosA | `checkpoints/rdd-epoch=00-auc@10=0.589.ckpt` |
 | DISK | 本机 PyTorch Hub 缓存中的 `checkpoints/depth-save.pth` |
 | XFeat | `third_party/accelerated_features/accelerated_features/weights/xfeat.pt` |
 | ALIKE-N | `third_party/ALIKE/models/alike-n.pth` |

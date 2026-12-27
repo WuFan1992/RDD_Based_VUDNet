@@ -8,8 +8,8 @@ import cv2
 import argparse
 import matplotlib.pyplot as plt
 import matplotlib
-from src.RDD_helper import RDD_helper
-from src.RDD import build
+from src.PosA_helper import PosAHelper
+from src.PosA import build
 import os
 from benchmarks.utils import pose_auc, angle_error_vec, angle_error_mat, symmetric_epipolar_distance, compute_symmetrical_epipolar_errors, compute_pose_error, compute_relative_pose, estimate_pose, dynamic_alpha
 
@@ -142,9 +142,7 @@ class AirGroundPoseMNNBenchmark:
                     im_A = cv2.imread(im_A_path)
                     im_B = cv2.imread(im_B_path)
                     
-                    if method == 'dense':
-                        kpts0, kpts1, conf = model_helper.match_dense(im_A, im_B, thr=0.01, resize=1600)
-                    elif method == 'lightglue':
+                    if method == 'lightglue':
                         kpts0, kpts1, conf = model_helper.match_lg(im_A, im_B, thr=0.01, resize=1600)
                     elif method == 'sparse':
                         kpts0, kpts1, conf = model_helper.match(im_A, im_B, thr=0.01, resize=1600)
@@ -229,7 +227,7 @@ def parse_arguments():
 
     parser.add_argument("--plot", action="store_true", help="Whether to plot the results.")
 
-    parser.add_argument("--method", type=str, default="sparse", help="Method for matching.")
+    parser.add_argument("--method", choices=("sparse", "lightglue", "aliked"), default="sparse", help="Method for matching.")
 
     parser.add_argument("--pose_estimator", type=str, default="opencv", choices=["opencv", "poselib"], help="Pose estimator backend.")
     
@@ -251,9 +249,9 @@ if __name__ == "__main__":
     model.to(device)
     benchmark = AirGroundPoseMNNBenchmark(data_root=args.data_root)
     model.eval()
-    model_helper = RDD_helper(model)
+    model_helper = PosAHelper(model)
     with torch.no_grad():
         method = args.method
-        out = benchmark.benchmark(model_helper, model_name='RDD', plot_every_iter=1, plot=args.plot, method=method, pose_estimator=args.pose_estimator)
-        with open(f'outputs/air_ground/RDD_{method}_{args.pose_estimator}.txt', 'w') as f:
+        out = benchmark.benchmark(model_helper, model_name='PosA', plot_every_iter=1, plot=args.plot, method=method, pose_estimator=args.pose_estimator)
+        with open(f'outputs/air_ground/PosA_{method}_{args.pose_estimator}.txt', 'w') as f:
             f.write(str(out))

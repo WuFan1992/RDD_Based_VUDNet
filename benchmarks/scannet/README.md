@@ -1,13 +1,13 @@
-# ScanNet-1500: RDD evaluation
+# ScanNet-1500: PosA evaluation
 
-This directory evaluates a trained RDD descriptor/detector on the standard
+This directory evaluates a trained PosA descriptor/detector on the standard
 **ScanNet-1500** indoor relative-pose benchmark.  It does not alter the model,
 training code, or MegaDepth benchmark.
 
 The protocol is deliberately aligned with the public XFeat evaluator:
 
 - 1,500 fixed ScanNet image pairs;
-- native RDD Dual-Softmax matching, by default with 4,096 detected points;
+- native PosA Dual-Softmax matching, by default with 4,096 detected points;
 - relative-pose AUC at 5, 10 and 20 degrees;
 - a PoseLib RANSAC pixel-threshold sweep from 0.5 to 6.0 pixels, with the same
   best-mean-AUC selection rule used in XFeat's public code.
@@ -48,7 +48,7 @@ datasets/scannet_test_1500/
     └── pose/
 ```
 
-The second layout is used by older RDD/TraqPoint test-set packages.  When the
+The second layout is used by older PosA/TraqPoint test-set packages.  When the
 test archive puts `test.npz` one directory above `scannet_test_1500`, simply
 pass that parent directory as `--data-root`.
 
@@ -70,7 +70,7 @@ Run the following from the repository root.  First check the data/model path on
 ten pairs:
 
 ```powershell
-python -m benchmarks.scannet.evaluate_rdd `
+python -m benchmarks.scannet.evaluate_posa `
   --data-root datasets/ScanNet `
   --weights checkpoints/your_detector.ckpt `
   --config configs/descriptor_g_u_pvgr_utility.yaml `
@@ -81,7 +81,7 @@ python -m benchmarks.scannet.evaluate_rdd `
 Use a **new** output directory for the complete 1,500-pair run:
 
 ```powershell
-python -m benchmarks.scannet.evaluate_rdd `
+python -m benchmarks.scannet.evaluate_posa `
   --data-root datasets/ScanNet `
   --weights checkpoints/your_detector.ckpt `
   --config configs/descriptor_g_u_pvgr_utility.yaml `

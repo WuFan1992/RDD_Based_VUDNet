@@ -28,7 +28,7 @@ machine-readable form. `inference_summary.json` reports mean, median, min,
 max and total inference time over the exported pairs. `skipped_pairs.jsonl`
 records unreadable or corrupt MegaDepth image pairs without stopping an export.
 
-The RGB external baselines use mutual nearest-neighbour cosine matching. RDD
+The RGB external baselines use mutual nearest-neighbour cosine matching. PosA
 uses its native Dual-Softmax matcher. These tools are intended for qualitative
 figures, not as a replacement for the project pose benchmark; keep the normal
 `mega_1500.py` evaluation for quantitative tables.
@@ -40,7 +40,7 @@ pair (`--pair-index 0`) to five separate folders. Remove `--pair-index 0` to
 export every validation pair, or use `--max-pairs K` for an ordered prefix.
 
 ```powershell
-python -m benchmarks.descriptor_match_visualization.visualize_rdd `
+python -m benchmarks.descriptor_match_visualization.visualize_posa `
   --weights checkpoints/your_rdd.ckpt `
   --output-dir results/descriptor_match_visualizations/rdd `
   --pair-index 0 --device cuda

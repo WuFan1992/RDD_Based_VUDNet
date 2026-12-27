@@ -1,12 +1,12 @@
-# HPatches: RDD homography evaluation
+# HPatches: PosA homography evaluation
 
-`evaluate_rdd_hpatches.py` evaluates an already trained RDD checkpoint using:
+`evaluate_posa_hpatches.py` evaluates an already trained PosA checkpoint using:
 
 - the **ALIKE/D2-Net HPatches sequence split**: reference `1.ppm` matched to
   targets `2.ppm`--`6.ppm`; the eight high-resolution D2-Net sequences are
   excluded by default, leaving **52 illumination + 56 viewpoint = 108
   sequences / 540 pairs**;
-- RDD's native sparse detector, descriptor, and Dual-Softmax matcher;
+- PosA's native sparse detector, descriptor, and Dual-Softmax matcher;
 - **MAGSAC++**, through OpenCV `cv2.USAC_MAGSAC`, to estimate each homography;
 - **MHA@3, MHA@5 and MHA@7**, defined by the average pixel distance between the
   four reference-image corners warped with the GT and estimated homographies.
@@ -53,7 +53,7 @@ excludes them by default so it can verify the expected 52/56 ALIKE split. Use
 
 ## 2. Environment
 
-Use the same environment as RDD inference. The script requires OpenCV with
+Use the same environment as PosA inference. The script requires OpenCV with
 `cv2.USAC_MAGSAC`; confirm it before running:
 
 ```bash
@@ -63,14 +63,14 @@ python -c "import cv2; print(cv2.__version__, cv2.USAC_MAGSAC)"
 If `USAC_MAGSAC` is absent, upgrade OpenCV to a build with USAC/MAGSAC++
 support. The current project environment was verified with OpenCV 4.11.0.
 
-## 3. Run RDD evaluation
+## 3. Run PosA evaluation
 
 Run from the project root. The configuration must describe the architecture
 used by the selected checkpoint; it can be omitted only when the checkpoint
 contains `hyper_parameters.model_config`.
 
 ```bash
-python -m benchmarks.HPatch.evaluate_rdd_hpatches \
+python -m benchmarks.HPatch.evaluate_posa_hpatches \
   --data-root /path/to/datasets/hpatches-sequences-release \
   --weights checkpoints/rdd_best.ckpt \
   --config configs/descriptor_o_no_orphan.yaml \

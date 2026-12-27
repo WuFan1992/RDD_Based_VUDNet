@@ -1,16 +1,16 @@
-# Aachen Day-Night v1.1: RDD localization evaluation
+# Aachen Day-Night v1.1: PosA localization evaluation
 
 This directory prepares a standard HLoc-style **Aachen Day-Night v1.1**
-localization submission for a trained RDD checkpoint. It is independent of
+localization submission for a trained PosA checkpoint. It is independent of
 training and existing MegaDepth benchmarks.
 
 The pipeline:
 
-1. extracts RDD sparse keypoints and descriptors for all database/query images;
+1. extracts PosA sparse keypoints and descriptors for all database/query images;
 2. uses the official reference SfM model's covisibility to match database images
-   with RDD Dual-Softmax and re-triangulate an RDD 3D model;
+   with PosA Dual-Softmax and re-triangulate an PosA 3D model;
 3. uses HLoc NetVLAD top-50 retrieval by default to pair each query with database images;
-4. matches those pairs with the same RDD Dual-Softmax rule;
+4. matches those pairs with the same PosA Dual-Softmax rule;
 5. uses HLoc/PyCOLMAP PnP+RANSAC to write a benchmark submission pose file.
 
 The public v1.1 dataset contains 6,697 reference images and 1,015 queries.
@@ -21,7 +21,7 @@ the standard `(0.25 m, 2 deg)`, `(0.5 m, 5 deg)`, and `(5 m, 10 deg)` scores.
 
 ## Prerequisites
 
-Use the same environment as RDD and install the project requirements, including
+Use the same environment as PosA and install the project requirements, including
 HLoc and PyCOLMAP:
 
 ```bash
@@ -68,14 +68,14 @@ curl -L --fail \
   -o datasets/aachen_v1.1/queries/day_time_queries_with_intrinsics.txt
 ```
 
-## Run RDD
+## Run PosA
 
 Run from the repository root. Pass `--config` whenever the checkpoint does not
 contain its `hyper_parameters.model_config` or when you want to make the
 architecture explicit.
 
 ```bash
-python -m benchmarks.aachen_day_night.pipeline_rdd \
+python -m benchmarks.aachen_day_night.pipeline_posa \
   --dataset-root datasets/aachen_v1.1 \
   --weights checkpoints/rdd_best.ckpt \
   --config configs/descriptor_o_no_orphan.yaml \
@@ -90,7 +90,7 @@ python -m benchmarks.aachen_day_night.pipeline_rdd \
   --pnp-ransac-threshold 12
 ```
 
-The first full run is expensive: RDD must extract features for about 7,700
+The first full run is expensive: PosA must extract features for about 7,700
 images and match database covisibility pairs to build its own 3D model. HDF5
 features and matches are retained in `--outputs`, so an interrupted run can be
 resumed. A complete reference model is also reused automatically; pass
@@ -100,7 +100,7 @@ count, PnP threshold, and dataset version for every compared method.
 
 If the final COLMAP global bundle adjustment raises `MemoryError: bad
 allocation`, use `--triangulation-mode low-memory`.  It preserves the known
-reference camera poses and triangulates RDD tracks but skips only the final
+reference camera poses and triangulates PosA tracks but skips only the final
 global BA/retriangulation cycle.  It is a practical fallback for a local
 machine, not a replacement for the default `full` mode when reporting
 paper-comparable results; run the default full mode on a high-memory node.
@@ -124,7 +124,7 @@ To compare only local features while holding retrieval fixed, pass a precomputed
 HLoc query-database pairs file:
 
 ```bash
-python -m benchmarks.aachen_day_night.pipeline_rdd ... \
+python -m benchmarks.aachen_day_night.pipeline_posa ... \
   --retrieval-pairs /path/to/pairs-query-netvlad50.txt
 ```
 

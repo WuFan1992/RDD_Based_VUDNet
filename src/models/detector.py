@@ -79,7 +79,7 @@ class ResBlock(nn.Module):
 
         return out
     
-class RDD_detector(nn.Module):
+class PosADetector(nn.Module):
     def __init__(self, block_dims, hidden_dim=128):
         super().__init__()
         self.input_transform = T.Compose([
@@ -178,4 +178,7 @@ def build_detector(config):
     if detector_type != 'legacy':
         raise ValueError(f"Unsupported detector type '{detector_type}'.")
     block_dims = config['block_dims']
-    return RDD_detector(block_dims, block_dims[-1])
+    return PosADetector(block_dims, block_dims[-1])
+
+
+RDD_detector = PosADetector  # Backward-compatible import.

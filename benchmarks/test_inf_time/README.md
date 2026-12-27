@@ -6,7 +6,7 @@
 python -m benchmarks.test_inf_time.run --model xfeat --scene all --device cuda --resize 1600 --max-keypoints 4096 --warmup 10 --output-dir results/test_inf_time/xfeat
 ```
 
-可选模型：`disk`、`xfeat`、`superpoint`、`aliked`、`rdd`、`ripe`、`ripepp`、`traqpoint`、`dedodev2`、`upal` 和 `ours`。每次独立进程执行，以避免模型源码中的 `src` 模块冲突。输出目录须为新目录，避免覆盖已有结果。
+可选模型：`disk`、`xfeat`、`superpoint`、`aliked`、`rdd`、`ripe`、`ripepp`、`traqpoint`、`dedodev2`、`upal` 和 `posa`（`ours` 为兼容别名）。每次独立进程执行，以避免模型源码中的 `src` 模块冲突。输出目录须为新目录，避免覆盖已有结果。
 
 ## 自定义权重
 

@@ -86,8 +86,8 @@ def main():
         parser.error("resize >= 32, max-keypoints > 0, and warmup >= 0 are required")
     if args.dino_weights and args.model != "traqpoint":
         parser.error("--dino-weights is only for TraqPoint")
-    if args.config and args.model != "ours":
-        parser.error("--config is only for your model")
+    if args.config and args.model not in {"ours", "posa"}:
+        parser.error("--config is only for PosA (posa or ours)")
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable.")

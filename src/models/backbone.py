@@ -26,7 +26,6 @@ from .convnext import (
     convnext_tiny,
     convnext_xlarge,
 )
-from .position_encoding import build_position_encoding
 from ..utils.misc import NestedTensor
 STRIDES = [4, 8, 16, 32]
 MODEL_TO_NUM_CHANNELS: Dict[str, list[int]] = {
@@ -195,9 +194,7 @@ class MobileNetFeatureExtractor(nn.Module):
             self.stage4 = nn.Sequential(*[self.model[i] for i in range(7, 14)])
             self.stage5 = nn.Sequential(*[self.model[i] for i in range(14, 18)])
 
-        # Do not feed the /2 feature map to the deformable transformer.  Keeping
-        # /4--/32 matches ResNet-50's feature resolutions and avoids a 4x token
-        # increase from the first feature level alone.
+        # Use /4--/32 features, consistent with the ResNet feature resolutions.
         self.stages = [self.stage2, self.stage3, self.stage4, self.stage5][: self.num_feature_levels]
 
     def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor]) -> Dict[str, NestedTensor]:
@@ -267,23 +264,18 @@ class Backbone(nn.Module):
         return self.encoder(x, tensor_list.mask)
     
 class Joiner(nn.Sequential):
-    def __init__(self, backbone, position_embedding):
-        super().__init__(backbone, position_embedding)
+    def __init__(self, backbone):
+        # Keep the backbone at index 0 to preserve existing checkpoint keys.
+        super().__init__(backbone)
         self.strides = backbone.strides
         self.num_channels = backbone.num_channels
 
     def forward(self, tensor_list: NestedTensor):
         xs = self[0](tensor_list)
-        out = []
-        pos = []
-        for x in xs.values():
-            out.append(x)
-            pos.append(self[1](x).to(x.tensors.dtype))
-        return out, pos
+        return list(xs.values())
 
 def build_backbone(config):
-    position_embedding = build_position_encoding(config)
     pretrain = config['pretrain_backbone']
     backbone = Backbone(config, pretrain)
-    model = Joiner(backbone, position_embedding)
+    model = Joiner(backbone)
     return model

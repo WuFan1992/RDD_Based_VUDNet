@@ -33,7 +33,7 @@ DEFAULT_OURS = ROOT / "checkpoints" / "rdd-epoch=00-auc@10=0.589.ckpt"
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--method", required=True, choices=METHODS + ("all",))
+    parser.add_argument("--method", required=True, choices=METHODS + ("posa", "all"))
     parser.add_argument("--image", required=True, type=Path, help="One input image.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "visualize_only_keypoint")
     parser.add_argument("--weights", type=Path, help="Override the checkpoint for a single method.")
@@ -89,17 +89,20 @@ def default_weight(method: str, variant: str) -> Path:
     return paths[method]
 
 
-def load_rdd(method: str, weight: Path, config_path: Path | None, device: torch.device, max_points: int):
+def load_local_model(method: str, weight: Path, config_path: Path | None, device: torch.device, max_points: int):
     root = THIRD_PARTY / "rdd_official" if method == "rdd" else ROOT
     with repository(root):
-        from src.RDD import _resolve_build_config, build
+        if method == "rdd":
+            from src.RDD import _resolve_build_config, build
+        else:
+            from src.PosA import _resolve_build_config, build
 
         # A complete detector checkpoint contains the trained backbone. Avoid
         # downloading classification initialization that would be overwritten.
         config = None
         if config_path is not None:
             config = require_file(config_path, "configuration")
-        elif method == "ours":
+        elif method in {"ours", "posa"}:
             checkpoint = torch.load(weight, map_location="cpu", weights_only=True)
             config = checkpoint.get("hyper_parameters", {}).get("model_config")
             del checkpoint
@@ -209,8 +212,8 @@ def load_superpoint(weight: Path, device: torch.device, max_points: int):
 
 
 def get_extractor(args, device: torch.device, weight: Path):
-    if args.method in {"rdd", "ours"}:
-        return load_rdd(args.method, weight, args.config if args.method == "ours" else None, device, args.max_keypoints)
+    if args.method in {"rdd", "ours", "posa"}:
+        return load_local_model(args.method, weight, args.config if args.method in {"ours", "posa"} else None, device, args.max_keypoints)
     factories = {
         "ripe": lambda: load_ripe(weight, device, args.max_keypoints),
         "ripepp": lambda: load_ripepp(weight, device, args.max_keypoints),
@@ -230,7 +233,7 @@ def run_one(args):
         raise RuntimeError(f"CUDA is unavailable: {device}")
     if args.resize < 0 or args.max_keypoints < 1 or args.radius < 1:
         raise ValueError("--resize must be >= 0; --max-keypoints and --radius must be positive.")
-    weight = args.weights or (args.ours_weights if args.method == "ours" else default_weight(args.method, args.alike_variant))
+    weight = args.weights or (args.ours_weights if args.method in {"ours", "posa"} else default_weight(args.method, args.alike_variant))
     weight = require_file(weight, f"{args.method} checkpoint")
     with Image.open(image_path) as source:
         original = ImageOps.exif_transpose(source).convert("RGB")

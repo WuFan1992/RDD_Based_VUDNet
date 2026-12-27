@@ -1,11 +1,10 @@
 # D: B (Focal Dual-Softmax + positive cap 0.8) plus descriptor-only
 # D-optimal geometry loss. It does not use detector scores. The first 15% of
 # optimizer steps have zero geometry weight; the next 10% linearly ramp to 0.01.
-RDD:
+POSA:
   DESCRIPTOR:
     BACKBONE: mobilenet_v3_large
     USE_22K: false
-    USE_DEFORMABLE_TRANSFORMER: false
     NUM_FEATURE_LEVELS: 5
     PRETRAIN_BACKBONE: true
     LAMBDA_ORPHAN: 1.0

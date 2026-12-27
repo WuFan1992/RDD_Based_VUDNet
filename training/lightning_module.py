@@ -12,8 +12,8 @@ from torch import optim
 from torch.optim.lr_scheduler import MultiStepLR, StepLR
 from collections import defaultdict
 import torch.nn.functional as F
-from src.RDD import build
-from src.RDD_helper import RDD_helper
+from src.PosA import build, _resolve_build_config
+from src.PosA_helper import PosAHelper
 from src.dataset import warper
 from training.losses.detector_loss import DetectorLoss, compute_correspondence
 from training.losses.descriptor_loss import DescriptorLoss
@@ -22,7 +22,7 @@ import numpy as np
 from src.utils.comm import all_gather
 
 
-class RDDLightningModule(pl.LightningModule):
+class PosALightningModule(pl.LightningModule):
     """Lightning module handling both descriptor and detector training phases."""
 
     def __init__(
@@ -43,6 +43,7 @@ class RDDLightningModule(pl.LightningModule):
         super().__init__()
         if stage not in {"descriptor", "detector"}:
             raise ValueError(f"Unknown training stage '{stage}'")
+        model_config = _resolve_build_config(config=model_config)
         self.save_hyperparameters(
             {
                 "stage": stage,
@@ -60,12 +61,14 @@ class RDDLightningModule(pl.LightningModule):
             }
         )
 
-        config = {"rdd": deepcopy(model_config)}
+        config = {"posa": deepcopy(model_config)}
         if stage == "detector":
-            config["rdd"]["train_detector"] = True
-        self.joint_training = stage == "detector" and config["rdd"]["detector"].get("joint_training", False)
+            config["posa"]["train_detector"] = True
+        self.joint_training = stage == "detector" and config["posa"]["detector"].get("joint_training", False)
+        if stage == "detector" and descriptor_weights:
+            config["posa"]["descriptor"]["pretrain_backbone"] = False
 
-        self.model = build(config["rdd"])
+        self.model = build(config["posa"])
         if stage == "detector":
             self.model.set_softdetect(top_k=512, scores_th=0.2)
 
@@ -79,9 +82,9 @@ class RDDLightningModule(pl.LightningModule):
                 if list(state.keys())[0].startswith('model.'):
                     state = {k[len('model.'):]: v for k, v in state.items() if k.startswith('model.')}
             self.model.load_state_dict(state, strict=False)
-            if not self.joint_training:
-                for param in self.model.descriptor.parameters():
-                    param.requires_grad = False
+        if stage == "detector" and not self.joint_training:
+            for param in self.model.descriptor.parameters():
+                param.requires_grad = False
         if stage == "descriptor":
             for param in self.model.detector.parameters():
                 param.requires_grad = False
@@ -124,7 +127,7 @@ class RDDLightningModule(pl.LightningModule):
             margin_confusion=descriptor_config.get("margin_confusion", 0.1),
         ) if stage == "descriptor" or self.joint_training else None
         self.warper = warper if stage == "descriptor" or self.joint_training else None
-        self.validation_helper: Optional[RDD_helper] = None
+        self.validation_helper: Optional[PosAHelper] = None
         self._descriptor_debug_metric_names = {
             'loss_dual_softmax', 'loss_circle', 'loss_orphan',
             'active_orphan_fraction',
@@ -441,12 +444,12 @@ class RDDLightningModule(pl.LightningModule):
             else:
                 self.model.set_softdetect(top_k=self.model.top_k)
         self.validation_step_outputs = []
-        # update RDD_helper for validation
+        # update helper for validation
         backbone = self.model.module if hasattr(self.model, "module") else self.model
         if self.validation_helper is None:
-            self.validation_helper = RDD_helper(backbone)
+            self.validation_helper = PosAHelper(backbone)
         else:
-            self.validation_helper.RDD = backbone
+            self.validation_helper.posa = backbone
         
     def validation_step(self, batch, batch_idx):
         self._val_inference(batch)
@@ -506,3 +509,7 @@ class RDDLightningModule(pl.LightningModule):
         to_remove = [key for key in state_dict.keys() if key.startswith("validation_helper.")]
         for key in to_remove:
             state_dict.pop(key)
+
+
+# Keep old imports working for training scripts and Lightning checkpoints.
+RDDLightningModule = PosALightningModule

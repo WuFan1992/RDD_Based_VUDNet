@@ -77,7 +77,7 @@ def parse_args():
 @torch.inference_mode()
 def main():
     args=parse_args()
-    from src.RDD import build
+    from src.PosA import build
     from benchmarks.mega_1500 import MegaDepthPoseMNNBenchmark
     torch.manual_seed(args.eval_seed);np.random.seed(args.eval_seed%(2**32))
     if args.device.startswith('cuda'):

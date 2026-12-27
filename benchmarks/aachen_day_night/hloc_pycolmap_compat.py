@@ -136,9 +136,9 @@ def create_db_from_model(
 
 
 def import_features(image_ids: Dict[str, int], database_path: Path, features_path: Path) -> None:
-    logger.info("Importing RDD keypoints into the COLMAP database...")
+    logger.info("Importing PosA keypoints into the COLMAP database...")
     database = COLMAPDatabase.connect(database_path)
-    for image_name, image_id in tqdm(image_ids.items(), desc="Import RDD keypoints"):
+    for image_name, image_id in tqdm(image_ids.items(), desc="Import PosA keypoints"):
         # HLoc feature coordinates are pixel-centred; COLMAP stores corners.
         database.add_keypoints(image_id, get_keypoints(features_path, image_name) + 0.5)
     database.commit()
@@ -151,13 +151,13 @@ def import_matches(
     pairs_path: Path,
     matches_path: Path,
 ) -> None:
-    logger.info("Importing RDD matches into the COLMAP database...")
+    logger.info("Importing PosA matches into the COLMAP database...")
     with pairs_path.open("r", encoding="utf-8") as handle:
         pairs = [line.split() for line in handle if line.strip()]
 
     database = COLMAPDatabase.connect(database_path)
     imported = set()
-    for name0, name1 in tqdm(pairs, desc="Import RDD matches"):
+    for name0, name1 in tqdm(pairs, desc="Import PosA matches"):
         image_id0, image_id1 = image_ids[name0], image_ids[name1]
         unordered = tuple(sorted((image_id0, image_id1)))
         if unordered in imported:
@@ -179,7 +179,7 @@ def geometric_verification(
     max_error: float = 4.0,
 ) -> None:
     """Keep only matches geometrically consistent with the fixed reference poses."""
-    logger.info("Performing fixed-pose geometric verification of RDD matches...")
+    logger.info("Performing fixed-pose geometric verification of PosA matches...")
     retrieval = parse_retrieval(pairs_path)
     database = COLMAPDatabase.connect(database_path)
     verified = set()
@@ -243,7 +243,7 @@ def triangulate_main(
     max_error: float = 4.0,
     low_memory: bool = False,
 ) -> pycolmap.Reconstruction:
-    """Build the RDD reference model while retaining the official camera poses."""
+    """Build the PosA reference model while retaining the official camera poses."""
     sfm_dir = Path(sfm_dir)
     reference_model, image_dir = Path(reference_model), Path(image_dir)
     pairs, features, matches = Path(pairs), Path(features), Path(matches)
@@ -277,7 +277,7 @@ def triangulate_main(
             "Use only when full triangulation exceeds available RAM."
         )
 
-    logger.info("Triangulating the RDD reference model...")
+    logger.info("Triangulating the PosA reference model...")
     try:
         reconstruction = pycolmap.triangulate_points(
             reference,
@@ -296,7 +296,7 @@ def triangulate_main(
                 "full mode on a high-memory node for the paper-comparable model."
             ) from exc
         raise
-    logger.info("Finished RDD triangulation:\n%s", reconstruction.summary())
+    logger.info("Finished PosA triangulation:\n%s", reconstruction.summary())
     return reconstruction
 
 
@@ -365,8 +365,8 @@ def localize_main(
 
     poses: Dict[str, pycolmap.Rigid3d] = {}
     logs: Dict[str, object] = {"features": str(features), "matches": str(matches), "retrieval": str(retrieval), "loc": {}}
-    logger.info("Localizing Aachen queries with RDD...")
-    for query_name, query_camera in tqdm(query_list, desc="RDD localization"):
+    logger.info("Localizing Aachen queries with PosA...")
+    for query_name, query_camera in tqdm(query_list, desc="PosA localization"):
         database_ids = [
             database_name_to_id[name]
             for name in retrieval_dict.get(query_name, [])

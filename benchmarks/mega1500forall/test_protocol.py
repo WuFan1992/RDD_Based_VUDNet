@@ -1,4 +1,4 @@
-"""Check that our RDD preprocessing and matching reproduce RDD_helper."""
+"""Check PosA preprocessing and sparse matching."""
 import unittest
 
 import numpy as np
@@ -6,10 +6,10 @@ import torch
 import torch.nn as nn
 
 from benchmarks.mega1500forall.extractors import PairMatcher
-from src.RDD_helper import RDD_helper
+from src.PosA_helper import PosAHelper
 
 
-class DummyRDD(nn.Module):
+class DummyPosA(nn.Module):
     def __init__(self):
         super().__init__()
         self.top_k = 3
@@ -30,9 +30,9 @@ class ProtocolTest(unittest.TestCase):
         generator = np.random.default_rng(42)
         image0 = generator.integers(0, 256, (97, 135, 3), dtype=np.uint8)
         image1 = generator.integers(0, 256, (121, 93, 3), dtype=np.uint8)
-        reference = DummyRDD()
-        adapter = DummyRDD()
-        expected = RDD_helper(reference).match(image0, image1, thr=0.01, resize=320, top_k=3)
+        reference = DummyPosA()
+        adapter = DummyPosA()
+        expected = PosAHelper(reference).match(image0, image1, thr=0.01, resize=320, top_k=3)
         matcher = PairMatcher("ours", lambda x: adapter.extract(x)[0], torch.device("cpu"),
                               resize=320, matcher="dual-softmax", threshold=0.01,
                               inv_temperature=20.0, mnn_threshold=0.0)

@@ -74,8 +74,8 @@ class FixedKeypointCache:
 class FixedKeypointMatcher:
     def __init__(self, model, cache, preprocessor=None, matcher=None):
         if preprocessor is None:
-            from src.RDD_helper import RDD_helper
-            preprocessor = RDD_helper(model)
+            from src.PosA_helper import PosAHelper
+            preprocessor = PosAHelper(model)
         if matcher is None:
             from src.matchers.dual_softmax_matcher import DualSoftmaxMatcher
             matcher = DualSoftmaxMatcher(inv_temperature=20, thr=.01)

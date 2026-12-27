@@ -1,5 +1,5 @@
 <#!
-Download the HPatches sequence release needed by evaluate_rdd_hpatches.py.
+Download the HPatches sequence release needed by evaluate_posa_hpatches.py.
 
 Usage:
   powershell -ExecutionPolicy Bypass -File .\benchmarks\HPatch\download_hpatches.ps1 -Destination D:\datasets

@@ -174,9 +174,7 @@ class MegaDepthPoseMNNBenchmark:
                     if im_A is None or im_B is None:
                         raise FileNotFoundError(f'Could not read image pair: {im_A_path}, {im_B_path}')
                 
-                    if method == 'dense':
-                        kpts0, kpts1, conf = model_helper.match_dense(im_A, im_B, thr=matching_threshold, resize=1600)
-                    elif method == 'lightglue':
+                    if method == 'lightglue':
                         kpts0, kpts1, conf = model_helper.match_lg(im_A, im_B, thr=matching_threshold, resize=1600)
                     elif method == 'sparse':
                         kpts0, kpts1, conf = model_helper.match(im_A, im_B, thr=matching_threshold, resize=1600)
@@ -291,7 +289,7 @@ def parse_arguments():
 
     parser.add_argument("--plot", action="store_true", help="Whether to plot the results.")
 
-    parser.add_argument("--method", type=str, default="sparse", help="Method for matching.")
+    parser.add_argument("--method", choices=("sparse", "lightglue", "aliked"), default="sparse", help="Method for matching.")
 
     parser.add_argument("--pose_estimator", type=str, default="opencv", choices=["opencv", "poselib"], help="Pose estimator backend.")
 
@@ -313,8 +311,8 @@ def parse_arguments():
 
 if __name__ == "__main__":
     args = parse_arguments()
-    from src.RDD_helper import RDD_helper
-    from src.RDD import build
+    from src.PosA_helper import PosAHelper
+    from src.PosA import build
     if not os.path.exists('outputs'):
         os.makedirs('outputs')
 
@@ -326,7 +324,7 @@ if __name__ == "__main__":
     model.to(device)
     benchmark = MegaDepthPoseMNNBenchmark(data_root=args.data_root)
     model.eval()
-    model_helper = RDD_helper(model)
+    model_helper = PosAHelper(model)
     with torch.no_grad():
         method = args.method
         def file_hash(path):
@@ -340,11 +338,11 @@ if __name__ == "__main__":
                         indices_sha256={name:file_hash(Path(args.data_root)/name) for name in benchmark.scene_names},
                         config_sha256=file_hash(args.config) if args.config else None,
                         top_k=model.top_k, detection_threshold=model.detection_threshold)
-        out = benchmark.benchmark(model_helper, model_name='RDD', plot_every_iter=1,
+        out = benchmark.benchmark(model_helper, model_name='PosA', plot_every_iter=1,
                                   plot=args.plot, method=method, pose_estimator=args.pose_estimator,
                                   output_dir=args.output_dir, epi_threshold=args.epi_threshold,
                                   eval_seed=args.eval_seed, metadata=metadata,
                                   coverage_grid_size=args.coverage_grid_size)
-        result_path = (args.output_dir/'result.txt') if args.output_dir else f'outputs/mega_1500/RDD_{method}_{args.pose_estimator}.txt'
+        result_path = (args.output_dir/'result.txt') if args.output_dir else f'outputs/mega_1500/PosA_{method}_{args.pose_estimator}.txt'
         with open(result_path, 'w') as f:
             f.write(str(out))

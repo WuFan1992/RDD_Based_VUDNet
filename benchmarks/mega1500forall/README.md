@@ -10,7 +10,7 @@
 
 ## 环境和权重
 
-支持 `disk`、`xfeat`、`superpoint`、`aliked`、`rdd`、`ripe`、`ripepp`、`traqpoint`、`dedodev2`、`upal`，另可选 `ours`。每次运行一个模型，避免官方代码中同名 `src` 模块冲突。
+支持 `disk`、`xfeat`、`superpoint`、`aliked`、`rdd`、`ripe`、`ripepp`、`traqpoint`、`dedodev2`、`upal`，另可选 `posa`（`ours` 为兼容别名）。每次运行一个模型，避免官方代码中同名 `src` 模块冲突。
 
 建议使用 Python 3.10 或更高版本的新环境。以下示例使用本机测试过的 PyTorch 2.6 / CUDA 12.4 组合；如果驱动或系统不同，请先按 [PyTorch 官方安装说明](https://docs.pytorch.org/get-started/previous-versions/)选择兼容版本：
 
@@ -35,7 +35,7 @@ pip install -r benchmarks/mega1500forall/requirements.txt
 | TraqPoint DINOv3 | `third_party/traqpoint_official/third_party/dinov3_convnext_base_pretrain_lvd1689m-801f2ba9.pth` |
 | DeDoDe-v2 | `third_party/weights/dedode/dedode_detector_L_v2.pth` 和 `dedode_descriptor_B.pth` |
 | UPAL | `third_party/upal_official/weights/upal.tar` |
-| 你的模型 | `checkpoints/rdd-epoch=00-auc@10=0.589.ckpt` |
+| PosA | `checkpoints/rdd-epoch=00-auc@10=0.589.ckpt` |
 
 DeDoDe-v2 使用官方 **v2 L 检测器 + B 描述子**。UPAL 使用官方权重和点分支，不使用线段匹配。使用 `--weights` 可替换单个模型的主要权重，DeDoDe 描述子另用 `--descriptor-weights`。你的 checkpoint 若没有嵌入模型配置，需用 `--config` 指定训练配置。
 
@@ -76,7 +76,7 @@ python -m benchmarks.mega1500forall.run --model ours --weights "checkpoints/rdd-
 
 默认对所有模型采用统一的 Dual-Softmax：逆温度 20、阈值 0.01，和项目原来的 RDD 流程一致；非 RDD 描述子先做 L2 归一化。可以改用 `--matcher mnn --mnn-threshold 0.0` 做互相最近邻比较。两种匹配规则的结果不要混作同一组对比。
 
-RDD/你的模型保持原 `RDD_helper` 的 OpenCV **BGR** 输入顺序，其余模型使用 RGB，符合各自接口；输入大小同原代码将长边缩到 1600，再向下取整为 32 的倍数，匹配坐标映射回原图。固定 `--eval-seed 0` 可让每对图像的 OpenCV 随机种子一致。AUC 使用原项目的 0.5 像素阈值换算方法和置信度 0.99999；估计失败的图像对保留为失败，不从 AUC 分母剔除。
+RDD/PosA 保持项目 `PosAHelper` 的 OpenCV **BGR** 输入顺序，其余模型使用 RGB，符合各自接口；输入大小同原代码将长边缩到 1600，再向下取整为 32 的倍数，匹配坐标映射回原图。固定 `--eval-seed 0` 可让每对图像的 OpenCV 随机种子一致。AUC 使用原项目的 0.5 像素阈值换算方法和置信度 0.99999；估计失败的图像对保留为失败，不从 AUC 分母剔除。
 
 各论文可能使用不同分辨率、点数、匹配器、描述子版本和 RANSAC 设置。本目录输出是**统一的本项目协议**，不能直接当作论文官方数字。项目原脚本的 `scale_intrinsics` 不启用。
 
