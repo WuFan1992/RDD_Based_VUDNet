@@ -1,0 +1,18 @@
+# Install PyTorch and torchvision compatible with your CUDA system first.
+numpy>=1.24,<2
+kornia>=0.7,<1
+opencv-python-headless>=4.8
+Pillow
+matplotlib
+yacs
+tqdm
+einops
+timm
+hydra-core>=1.3,<1.4
+omegaconf>=2.2,<2.4
+lightning>=2.5,<3
+pyrootutils
+h5py
+scikit-learn
+huggingface_hub>=0.30,<1
+safetensors
