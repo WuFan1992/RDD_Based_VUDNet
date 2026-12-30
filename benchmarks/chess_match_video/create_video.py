@@ -42,6 +42,33 @@ def load_pose(path):
     return pose
 
 
+def epipolar_status(points0, points1, pose0, pose1, K, threshold, K1=None):
+    """-1 unknown, 0 inconsistent, 1 consistent under the reference geometry."""
+    status = np.full(len(points0), -1, dtype=np.int8)
+    if not len(points0) or pose0 is None or pose1 is None:
+        return status
+    relative = np.linalg.inv(pose1) @ pose0
+    t = relative[:3, 3]
+    norm = np.linalg.norm(t)
+    if not np.isfinite(relative).all() or norm < 1e-8:
+        return status
+    x, y, z = t / norm
+    cross = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    E = cross @ relative[:3, :3]
+    invK0 = np.linalg.inv(K)
+    invK1 = np.linalg.inv(K if K1 is None else K1)
+    p0 = np.column_stack((points0, np.ones(len(points0)))) @ invK0.T
+    p1 = np.column_stack((points1, np.ones(len(points1)))) @ invK1.T
+    lines1, lines0 = p0 @ E.T, p1 @ E
+    residual = np.sum(p1 * lines1, axis=1) ** 2
+    d0 = np.sum(lines0[:, :2] ** 2, axis=1)
+    d1 = np.sum(lines1[:, :2] ** 2, axis=1)
+    valid = np.isfinite(residual) & np.isfinite(d0) & np.isfinite(d1) & (d0 > 1e-24) & (d1 > 1e-24)
+    errors = residual[valid] * (1.0 / d0[valid] + 1.0 / d1[valid])
+    status[valid] = (errors < threshold).astype(np.int8)
+    return status
+
+
 def evaluate(points0, points1, pose0, pose1, K, seed, threshold):
     if pose0 is None or pose1 is None:
         return {"status": "invalid_ground_truth", "rotation_error_deg": None,
@@ -89,8 +116,38 @@ def text(image, value, xy, size=0.6, color=(225, 230, 238), thickness=1):
     cv2.putText(image, value, xy, cv2.FONT_HERSHEY_SIMPLEX, size, color, thickness, cv2.LINE_AA)
 
 
+def fit_panel(image, width, height):
+    """Fit an image without distortion and return its exact coordinate transform."""
+    h, w = image.shape[:2]
+    scale = min(width / w, height / h)
+    rw = min(width, max(1, round(w * scale)))
+    rh = min(height, max(1, round(h * scale)))
+    x, y = (width - rw) // 2, (height - rh) // 2
+    panel = np.full((height, width, 3), (25, 22, 21), dtype=np.uint8)
+    panel[y:y + rh, x:x + rw] = cv2.resize(image, (rw, rh), interpolation=cv2.INTER_AREA)
+    return panel, np.array([rw / w, rh / h]), np.array([x, y])
+
+
+def select_colored_matches(status, limit):
+    """Show a few inconsistent matches when present; colors are not proportional to counts."""
+    groups = {v: np.flatnonzero(status == v) for v in (-1, 0, 1)}
+    selected = []
+    def take(value, count):
+        candidates = groups[value]
+        n = min(count, len(candidates))
+        if n:
+            positions = np.linspace(0, len(candidates) - 1, n, dtype=int)
+            selected.extend(candidates[positions].tolist())
+            groups[value] = np.delete(candidates, positions)
+    take(0, max(1, limit // 4))
+    take(1, limit - len(selected))
+    take(-1, limit - len(selected))
+    take(0, limit - len(selected))
+    return np.asarray(selected, dtype=int)
+
+
 def render_frame(reference, moving, frame_id, reference_id, data, max_lines, axis_max,
-                 dataset_label="CHESS", reference_label="GT"):
+                 dataset_label="CHESS", reference_label="GT", color_matches=False):
     panel_w, panel_h, row_h, chart_w = 480, 360, 395, 400
     left = 20
     top = 60
@@ -100,8 +157,8 @@ def render_frame(reference, moving, frame_id, reference_id, data, max_lines, axi
     image = np.full((height, width, 3), (25, 22, 21), dtype=np.uint8)
     text(image, f"{dataset_label}  |  Relative pose comparison", (20, 32), 0.8, (245, 245, 245), 2)
     text(image, f"Reference {reference_id:06d}  ->  frame {frame_id:06d}", (650, 32), 0.7)
-    ref_small = cv2.resize(reference, (panel_w, panel_h), interpolation=cv2.INTER_AREA)
-    mov_small = cv2.resize(moving, (panel_w, panel_h), interpolation=cv2.INTER_AREA)
+    ref_small, scale0, offset0 = fit_panel(reference, panel_w, panel_h)
+    mov_small, scale1, offset1 = fit_panel(moving, panel_w, panel_h)
     for row, method in enumerate(METHODS):
         y = top + row * row_h
         item = data[method]
@@ -111,20 +168,26 @@ def render_frame(reference, moving, frame_id, reference_id, data, max_lines, axi
         count = len(p0)
         if count:
             # Uniform deterministic selection only affects visual clutter, never pose estimation.
-            indices = np.linspace(0, count - 1, min(count, max_lines), dtype=int)
-            scale = np.array([panel_w / reference.shape[1], panel_h / reference.shape[0]])
-            scale1 = np.array([panel_w / moving.shape[1], panel_h / moving.shape[0]])
+            indices = (select_colored_matches(item["match_status"], max_lines) if color_matches
+                       else np.linspace(0, count - 1, min(count, max_lines), dtype=int))
             for idx in indices:
-                a = np.rint(p0[idx] * scale + [left, y]).astype(int)
-                b = np.rint(p1[idx] * scale1 + [left + panel_w, y]).astype(int)
-                cv2.line(image, tuple(a), tuple(b), (40, 232, 45), 1, cv2.LINE_AA)
-                cv2.circle(image, tuple(a), 2, (40, 232, 45), -1, cv2.LINE_AA)
-                cv2.circle(image, tuple(b), 2, (40, 232, 45), -1, cv2.LINE_AA)
+                a = np.rint(p0[idx] * scale0 + offset0 + [left, y]).astype(int)
+                b = np.rint(p1[idx] * scale1 + offset1 + [left + panel_w, y]).astype(int)
+                color = {1: (40, 232, 45), 0: (40, 40, 245), -1: (185, 185, 185)}[int(item["match_status"][idx])] if color_matches else (40, 232, 45)
+                cv2.line(image, tuple(a), tuple(b), color, 1, cv2.LINE_AA)
+                cv2.circle(image, tuple(a), 2, color, -1, cv2.LINE_AA)
+                cv2.circle(image, tuple(b), 2, color, -1, cv2.LINE_AA)
         cv2.rectangle(image, (left, y), (left + 210, y + 29), (20, 20, 20), -1)
         text(image, f"{NAMES[method]} | reference", (left + 8, y + 21), 0.55, (255, 255, 255), 1)
         cv2.rectangle(image, (left + panel_w, y), (left + panel_w + 170, y + 29), (20, 20, 20), -1)
         text(image, f"frame {frame_id:06d}", (left + panel_w + 8, y + 21), 0.55, (255, 255, 255), 1)
-        text(image, f"{NAMES[method]}: {count} matches  |  {min(count, max_lines)} shown", (left, y + panel_h + 23), 0.56)
+        if color_matches:
+            status = item["match_status"]
+            caption = (f"{NAMES[method]}: {count} matches | G:{np.count_nonzero(status == 1)} "
+                       f"R:{np.count_nonzero(status == 0)} U:{np.count_nonzero(status == -1)} | {min(count, max_lines)} shown")
+        else:
+            caption = f"{NAMES[method]}: {count} matches  |  {min(count, max_lines)} shown"
+        text(image, caption, (left, y + panel_h + 23), 0.52)
     x0 = left + panel_w * 2 + 45
     chart_y = top + 100
     chart_h = 600
@@ -148,7 +211,12 @@ def render_frame(reference, moving, frame_id, reference_id, data, max_lines, axi
             text(image, "N/A", (x, chart_bottom - 10), 0.55, (230, 230, 230), 1)
         text(image, NAMES[method], (x - 4, chart_bottom + 25), 0.5)
     text(image, f"Axis capped at {axis_max:g} deg; labels show actual values", (x0, chart_bottom + 55), 0.42)
-    text(image, "Green lines: tentative matches, not verified inliers", (x0, chart_bottom + 84), 0.42)
+    if color_matches:
+        text(image, "Green: consistent  Red: inconsistent", (x0, chart_bottom + 84), 0.42)
+        text(image, f"Gray: unknown | based on {reference_label} geometry", (x0, chart_bottom + 131), 0.42)
+        text(image, "Counts include all matches; lines are sampled", (x0, chart_bottom + 154), 0.42)
+    else:
+        text(image, "Green lines: tentative matches, not verified inliers", (x0, chart_bottom + 84), 0.42)
     text(image, f"N/A: zero baseline, invalid {reference_label}, or pose failed", (x0, chart_bottom + 108), 0.42)
     return image
 
@@ -174,8 +242,10 @@ def main():
     parser.add_argument("--axis-max", type=float, default=90)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--ransac-threshold", type=float, default=0.5)
+    parser.add_argument("--color-by-epipolar", action="store_true", help="Color epipolar-consistent matches green, inconsistent red, unknown gray.")
+    parser.add_argument("--epipolar-threshold", type=float, default=1e-4, help="Squared normalized symmetric epipolar-error threshold.")
     args = parser.parse_args()
-    if args.step <= 0 or args.start > args.end or args.fps <= 0 or args.resize < 32 or args.max_keypoints < 1 or args.max_drawn_matches < 1 or args.axis_max <= 0 or args.ransac_threshold <= 0:
+    if args.step <= 0 or args.start > args.end or args.fps <= 0 or args.resize < 32 or args.max_keypoints < 1 or args.max_drawn_matches < 1 or args.axis_max <= 0 or args.ransac_threshold <= 0 or not np.isfinite(args.epipolar_threshold) or args.epipolar_threshold <= 0:
         parser.error("Invalid range or non-positive display/evaluation parameter")
     if args.output_dir.exists():
         parser.error(f"Output directory already exists: {args.output_dir}; choose a new directory")
@@ -210,9 +280,14 @@ def main():
             if image is None or (image.shape[1], image.shape[0]) != dimensions:
                 raise ValueError(f"Invalid image dimensions or unreadable image: {image_path}")
             p0, p1, score = matcher.match(reference, image)
-            result = evaluate(p0, p1, ref_pose, load_pose(pose_path), K,
+            pose1 = load_pose(pose_path)
+            result = evaluate(p0, p1, ref_pose, pose1, K,
                               (args.seed + idx) % (2**31 - 1), args.ransac_threshold)
             rows[idx][method] = {"points0": p0, "points1": p1, "matches": len(score), **result}
+            if args.color_by_epipolar:
+                status = epipolar_status(p0, p1, ref_pose, pose1, K, args.epipolar_threshold)
+                rows[idx][method].update(match_status=status, epi_consistent=int(np.count_nonzero(status == 1)),
+                                         epi_inconsistent=int(np.count_nonzero(status == 0)), epi_unknown=int(np.count_nonzero(status == -1)))
             print(f"{NAMES[method]} {j + 1}/{len(frames)} frame={idx} matches={len(score)} status={result['status']} error={result['pose_error_deg']}", flush=True)
         del matcher, cached, extractor
         gc.collect()
@@ -220,7 +295,7 @@ def main():
             torch.cuda.empty_cache()
     args.output_dir.mkdir(parents=True)
     video_path = args.output_dir / "chess_comparison.mp4"
-    first = render_frame(reference, cv2.imread(str(paths(frames[0])[0])), frames[0], args.reference, rows[frames[0]], args.max_drawn_matches, args.axis_max)
+    first = render_frame(reference, cv2.imread(str(paths(frames[0])[0])), frames[0], args.reference, rows[frames[0]], args.max_drawn_matches, args.axis_max, color_matches=args.color_by_epipolar)
     height, width = first.shape[:2]
     writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), args.fps, (width, height))
     if not writer.isOpened():
@@ -228,11 +303,13 @@ def main():
     try:
         for idx in frames:
             image = cv2.imread(str(paths(idx)[0]), cv2.IMREAD_COLOR)
-            writer.write(render_frame(reference, image, idx, args.reference, rows[idx], args.max_drawn_matches, args.axis_max))
+            writer.write(render_frame(reference, image, idx, args.reference, rows[idx], args.max_drawn_matches, args.axis_max, color_matches=args.color_by_epipolar))
     finally:
         writer.release()
     with (args.output_dir / "pose_errors.csv").open("w", encoding="utf-8", newline="") as file:
         fields = ["frame", "method", "matches", "inliers", "rotation_error_deg", "translation_error_deg", "pose_error_deg", "status"]
+        if args.color_by_epipolar:
+            fields += ["epi_consistent", "epi_inconsistent", "epi_unknown"]
         out = csv.DictWriter(file, fieldnames=fields)
         out.writeheader()
         for idx in frames:
@@ -248,6 +325,13 @@ def main():
             "note": "Green lines are tentative matches, not ground-truth verified; only a subset is drawn. All matches are used for pose.",
             "weights": {m: str(p) for m, p in weights.items()}, "config": str(config) if config else None,
             "point_cloud": "not used: two-view relative pose uses 2D correspondences and calibrated intrinsics"}
+    if args.color_by_epipolar:
+        meta["match_color"] = {"green": "symmetric epipolar error below threshold", "red": "error at or above threshold",
+                               "gray": "unknown: zero baseline, invalid pose, or degenerate epipolar geometry",
+                               "squared_normalized_threshold": args.epipolar_threshold,
+                               "limitation": "Epipolar consistency alone does not prove a correspondence is correct",
+                               "line_sampling": "up to one quarter reserved for inconsistent matches when available; other lines filled with consistent and unknown matches"}
+        meta["note"] = "Line colors use reference-pose epipolar geometry; sampled lines are not representative of the color counts. All matches are used for pose."
     (args.output_dir / "manifest.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Saved video: {video_path.resolve()}\nSaved statistics: {(args.output_dir / 'pose_errors.csv').resolve()}", flush=True)
 

@@ -22,3 +22,13 @@ frame 400 与自身比较时没有平移基线，平移方向和组合误差不�
 python -m benchmarks.chess_match_video.create_video --device cuda --start 200 --end 600 --step 200 --output-dir results/chess_match_video_smoke
 python -m benchmarks.chess_match_video.create_video --device cuda --resize 640 --output-dir results/chess_match_video_640
 ```
+
+## 红绿线、2 fps 版本
+
+```bash
+python -m benchmarks.chess_match_video.create_video --device cuda --color-by-epipolar --fps 2 --output-dir results/chess_match_video_colored
+```
+
+与 BCOM 红绿线视频一致，使用参考位姿计算平方归一化对称极线误差，默认阈值为 `1e-4`。绿色表示与参考几何一致，红色表示不一致，灰色表示零基线或其他退化情况无法判断。Chess 使用逐帧 `pose.txt` 位姿以及 `coarse/cameras.bin` 的相机模型；绿色的极线一致只是一项几何条件，不能保证匹配绝对正确。
+
+每行 G/R/U 为全部匹配中几何一致、不一致和未知的数量。屏幕最多显示 `--max-drawn-matches` 条线，并优先保留一部分红线，方便观察，因此可见线条的颜色比例可能不同于总匹配的比例；位姿估计仍使用所有匹配。CSV 中的 `epi_consistent`、`epi_inconsistent`、`epi_unknown` 列保存相应数量。

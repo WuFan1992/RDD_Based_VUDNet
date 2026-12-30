@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 import torch
 
-from benchmarks.chess_match_video.create_video import METHODS, NAMES, ReferenceCache, evaluate, render_frame
+from benchmarks.chess_match_video.create_video import METHODS, NAMES, ReferenceCache, epipolar_status, evaluate, render_frame
 from benchmarks.mega1500forall.extractors import ROOT, PairMatcher, build_extractor, defaults, require
 
 
@@ -98,9 +98,11 @@ def main():
     parser.add_argument("--max-drawn-matches", type=int, default=100)
     parser.add_argument("--axis-max", type=float, default=90)
     parser.add_argument("--ransac-threshold", type=float, default=0.5)
+    parser.add_argument("--color-by-epipolar", action="store_true", help="Color COLMAP epipolar-consistent matches green, inconsistent red, unknown gray.")
+    parser.add_argument("--epipolar-threshold", type=float, default=1e-4, help="Squared normalized symmetric epipolar-error threshold.")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    if args.start > args.end or args.fps <= 0 or args.resize < 32 or args.max_keypoints < 1 or args.max_drawn_matches < 1 or args.axis_max <= 0 or args.ransac_threshold <= 0:
+    if args.start > args.end or args.fps <= 0 or args.resize < 32 or args.max_keypoints < 1 or args.max_drawn_matches < 1 or args.axis_max <= 0 or args.ransac_threshold <= 0 or not np.isfinite(args.epipolar_threshold) or args.epipolar_threshold <= 0:
         parser.error("Invalid range or non-positive display/evaluation parameter")
     if args.output_dir.exists():
         parser.error(f"Output directory already exists: {args.output_dir}; choose a new directory")
@@ -141,9 +143,14 @@ def main():
             if image is None or (image.shape[1], image.shape[0]) != dimensions:
                 raise ValueError(f"Unreadable image or wrong dimensions: {path}")
             p0, p1, score = matcher.match(reference, image)
-            result = evaluate(undistort(p0, K, distortion), undistort(p1, K, distortion), reference_pose,
-                              registered[path.name][1], K, (args.seed + idx) % (2**31 - 1), args.ransac_threshold)
+            u0, u1 = undistort(p0, K, distortion), undistort(p1, K, distortion)
+            pose1 = registered[path.name][1]
+            result = evaluate(u0, u1, reference_pose, pose1, K, (args.seed + idx) % (2**31 - 1), args.ransac_threshold)
             rows[idx][method] = {"points0": p0, "points1": p1, "matches": len(score), **result}
+            if args.color_by_epipolar:
+                status = epipolar_status(u0, u1, reference_pose, pose1, K, args.epipolar_threshold)
+                rows[idx][method].update(match_status=status, epi_consistent=int(np.count_nonzero(status == 1)),
+                                         epi_inconsistent=int(np.count_nonzero(status == 0)), epi_unknown=int(np.count_nonzero(status == -1)))
             print(f"{NAMES[method]} {number}/{len(image_paths)} frame={idx} matches={len(score)} status={result['status']} error={result['pose_error_deg']}", flush=True)
         del matcher, cached, extractor
         gc.collect()
@@ -154,7 +161,8 @@ def main():
     def render(path):
         image = cv2.imread(str(path), cv2.IMREAD_COLOR)
         return render_frame(reference, image, int(path.stem), args.reference, rows[int(path.stem)],
-                            args.max_drawn_matches, args.axis_max, dataset_label="BCOM 4A", reference_label="COLMAP")
+                            args.max_drawn_matches, args.axis_max, dataset_label="BCOM 4A", reference_label="COLMAP",
+                            color_matches=args.color_by_epipolar)
     first = render(image_paths[0])
     height, width = first.shape[:2]
     writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), args.fps, (width, height))
@@ -167,6 +175,8 @@ def main():
         writer.release()
     with (args.output_dir / "pose_errors.csv").open("w", encoding="utf-8", newline="") as file:
         fields = ["frame", "method", "matches", "inliers", "rotation_error_deg", "translation_error_deg", "pose_error_deg", "status"]
+        if args.color_by_epipolar:
+            fields += ["epi_consistent", "epi_inconsistent", "epi_unknown"]
         out = csv.DictWriter(file, fieldnames=fields)
         out.writeheader()
         for path in image_paths:
@@ -184,6 +194,13 @@ def main():
                 "note": "Green lines are tentative matches, not verified inliers; only a subset is drawn. All matches are used for pose.",
                 "weights": {m: str(p) for m, p in weights.items()}, "config": str(config) if config else None,
                 "point_cloud": "not used for two-view relative pose estimation"}
+    if args.color_by_epipolar:
+        metadata["match_color"] = {"green": "COLMAP symmetric epipolar error below threshold", "red": "error at or above threshold",
+                                   "gray": "unknown: zero baseline or degenerate epipolar geometry",
+                                   "squared_normalized_threshold": args.epipolar_threshold,
+                                   "limitation": "COLMAP is not independent ground truth; epipolar consistency does not prove a correspondence is correct",
+                                   "line_sampling": "up to one quarter reserved for inconsistent matches when available; other lines filled with consistent and unknown matches"}
+        metadata["note"] = "Line colors use COLMAP epipolar geometry; sampled lines are not representative of the color counts. All matches are used for pose."
     (args.output_dir / "manifest.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Saved video: {video_path.resolve()}\nSaved statistics: {(args.output_dir / 'pose_errors.csv').resolve()}", flush=True)
 

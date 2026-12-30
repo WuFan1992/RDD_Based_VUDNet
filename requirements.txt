@@ -1,16 +1,26 @@
-opencv_python
-ninja
-poselib
-tqdm
-kornia
-matplotlib
-yacs
-numba
-pyyaml
-tensorboard
-h5py
-git+https://github.com/cvg/Hierarchical-Localization.git
-pytorch-lightning>=2.1
-timm
-jsmin
-shortuuid
+# Core PosA inference, training, MegaDepth-1500 and ScanNet-1500 dependencies.
+# Python 3.9; install matching torch==2.6.0 and torchvision==0.21.0 first.
+# Versions match the local sdr environment; see README.md for CUDA installation.
+numpy==2.0.2
+opencv-python==4.13.0.90
+Pillow==11.3.0
+scipy==1.13.1
+numba==0.60.0
+h5py==3.14.0
+kornia==0.8.2
+kornia-rs==0.1.10
+yacs==0.1.8
+PyYAML==6.0.3
+timm==1.0.28
+huggingface-hub==1.8.0
+safetensors==0.7.0
+pytorch-lightning==2.6.0
+torchmetrics==1.8.2
+lightning-utilities==0.15.2
+tensorboard==2.20.0
+matplotlib==3.9.4
+tqdm==4.67.3
+poselib==2.0.5
+
+# Optional benchmark and third-party integrations have their own dependencies.
+# HLoc is not required by the core workflows listed above.
