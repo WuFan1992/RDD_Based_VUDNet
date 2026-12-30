@@ -38,19 +38,6 @@ def parse_args() -> argparse.Namespace:
                         help='Path to the MegaDepth test dataset root directory.')
     parser.add_argument('--val_indices_root', type=Path, default=Path('train_data/megadepth_indices/scene_info_val_1500'),
                         help='Path (relative to MegaDepth root) to validation index files.')
-    parser.add_argument('--aerial_train_dataset', type=str, default='air_ground',
-                        choices=['air_ground', 'aerial_megadepth', 'none'],
-                        help='Optional aerial training split to append to MegaDepth.')
-    parser.add_argument('--air_ground_root', type=Path, default=Path('./data/air_ground_train'),
-                        help='Path to the AirGround dataset root directory.')
-    parser.add_argument('--air_ground_npz_root', type=Path, default=Path('./data/air_ground_train/indices'),
-                        help='Path to the AirGround dataset indices directory.')
-    parser.add_argument('--aerial_megadepth_root', type=Path,
-                        default=Path('./data/aerial-megadepth/megadepth_aerial_processed'),
-                        help='Path to the AerialMegaDepth dataset root directory.')
-    parser.add_argument('--aerial_megadepth_npz_path', type=Path,
-                        default=Path('./data/aerial-megadepth/data_splits'),
-                        help='Path to an AerialMegaDepth index .npz file or a directory of .npz files.')
     parser.add_argument('--ckpt_save_path', type=Path, default=Path('./runs/'),
                         help='Directory to save checkpoints and logs.')
     parser.add_argument('--config', type=Path, default=None,
@@ -239,11 +226,6 @@ def main() -> None:
             train_detector=False,
             seed=args.seed,
             no_crop=args.no_crop,
-            aerial_train_dataset=args.aerial_train_dataset,
-            air_ground_root=args.air_ground_root,
-            air_ground_npz_root=args.air_ground_npz_root,
-            aerial_megadepth_root=args.aerial_megadepth_root,
-            aerial_megadepth_npz_path=args.aerial_megadepth_npz_path,
         )
         descriptor_logger, descriptor_checkpoint = build_stage_logger_and_checkpoint(ckpt_root, 'descriptor')
         descriptor_trainer = pl.Trainer(
@@ -290,11 +272,6 @@ def main() -> None:
             train_detector=not joint_training,
             seed=args.seed,
             no_crop=args.no_crop,
-            aerial_train_dataset=args.aerial_train_dataset,
-            air_ground_root=args.air_ground_root,
-            air_ground_npz_root=args.air_ground_npz_root,
-            aerial_megadepth_root=args.aerial_megadepth_root,
-            aerial_megadepth_npz_path=args.aerial_megadepth_npz_path,
         )
         detector_stage_name = 'joint' if joint_training else 'detector'
         detector_logger, detector_checkpoint = build_stage_logger_and_checkpoint(ckpt_root, detector_stage_name)

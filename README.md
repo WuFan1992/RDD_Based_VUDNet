@@ -97,17 +97,17 @@ ALIKED's pretrained `aliked-n16.pth` is downloaded by its loader on first use an
 ### Stage 1: train the descriptor
 
 ```bash
-python -m training.train --megadepth_root_path datasets --config configs/descriptor_g_u_pvgr_utility.yaml --ckpt_save_path outputs/training --aerial_train_dataset none --batch_size 1 --num_workers 8 --seed 0 --descriptor_epochs 20 --accelerator gpu --devices 1
+python -m training.train --megadepth_root_path datasets --config configs/descriptor_g_u_pvgr_utility.yaml --ckpt_save_path outputs/training --batch_size 1 --num_workers 8 --seed 0 --descriptor_epochs 20 --accelerator gpu --devices 1
 ```
 
-The command sets `--aerial_train_dataset none` for MegaDepth-only training; the code otherwise defaults to adding an Air-to-Ground dataset. `20` epochs is an example, not a generally optimal value. The checkpoint callback monitors validation `auc@10`, saves the top five checkpoints and `last.ckpt` under `outputs/training/descriptor/version_*/checkpoints/`.
+Training uses MegaDepth only. `20` epochs is an example, not a generally optimal value. The checkpoint callback monitors validation `auc@10`, saves the top five checkpoints and `last.ckpt` under `outputs/training/descriptor/version_*/checkpoints/`.
 
 ### Stage 2: train the detector
 
 Choose the descriptor checkpoint with the best **validation** AUC@10 and pass its actual path:
 
 ```bash
-python -m training.train --megadepth_root_path datasets --config configs/descriptor_g_u_pvgr_utility.yaml --ckpt_save_path outputs/training --aerial_train_dataset none --batch_size 1 --num_workers 8 --seed 0 --train_detector --detector_from path/to/best_descriptor.ckpt --detector_epochs 20 --accelerator gpu --devices 1
+python -m training.train --megadepth_root_path datasets --config configs/descriptor_g_u_pvgr_utility.yaml --ckpt_save_path outputs/training --batch_size 1 --num_workers 8 --seed 0 --train_detector --detector_from path/to/best_descriptor.ckpt --detector_epochs 20 --accelerator gpu --devices 1
 ```
 
 Choose the detector checkpoint using validation AUC@10, then evaluate it on a separate test set. Checkpoints and TensorBoard logs are saved under `outputs/training/detector/version_*/`. To resume an interrupted stage, use `--resume_descriptor path/to/last.ckpt` or `--resume_detector path/to/last.ckpt` with the matching settings. The command-line batch size is per device; the training code scales the learning rate using the effective batch size.

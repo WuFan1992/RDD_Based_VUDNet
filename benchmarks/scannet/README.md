@@ -114,14 +114,14 @@ python -m training.train `
   --megadepth_root_path datasets `
   --config configs/descriptor_g_u_pvgr_utility.yaml `
   --ckpt_save_path outputs/scannet_transfer/descriptor `
-  --aerial_train_dataset none --batch_size 1 --seed 0 --descriptor_epochs 20
+  --batch_size 1 --seed 0 --descriptor_epochs 20
 
 # Stage 2: detector, using the best AUC@10 descriptor checkpoint
 python -m training.train `
   --megadepth_root_path datasets `
   --config configs/descriptor_g_u_pvgr_utility.yaml `
   --ckpt_save_path outputs/scannet_transfer/detector `
-  --aerial_train_dataset none --batch_size 1 --seed 0 `
+  --batch_size 1 --seed 0 `
   --train_detector --detector_from outputs/scannet_transfer/descriptor/descriptor/version_0/checkpoints/your_best.ckpt `
   --detector_epochs 20
 ```

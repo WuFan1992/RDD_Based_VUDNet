@@ -12,8 +12,6 @@ import torch
 from torch.utils.data import ConcatDataset, DataLoader
 
 from src.dataset.megadepth import MegaDepthDataset
-from src.dataset.air_ground_dataset import AirGroundDataset
-from src.dataset.aerial_megadepth import AerialMegaDepthDataset
 
 
 def _seed_worker(worker_id: int, base_seed: int) -> None:
@@ -24,7 +22,7 @@ def _seed_worker(worker_id: int, base_seed: int) -> None:
 
 
 class CombinedDataModule(pl.LightningDataModule):
-    """Lightning DataModule with MegaDepth plus one optional aerial training split."""
+    """Lightning DataModule for MegaDepth training and validation."""
 
     def __init__(
         self,
@@ -37,11 +35,6 @@ class CombinedDataModule(pl.LightningDataModule):
         seed: int,
         no_crop: bool = False,
         val_res: int = 1600,
-        aerial_train_dataset: str = "air_ground",
-        air_ground_root: Optional[Path] = None,
-        air_ground_npz_root: Optional[Path] = None,
-        aerial_megadepth_root: Optional[Path] = None,
-        aerial_megadepth_npz_path: Optional[Path] = None,
     ) -> None:
         super().__init__()
         self.megadepth_root = Path(megadepth_root_path)
@@ -56,11 +49,6 @@ class CombinedDataModule(pl.LightningDataModule):
         self.val_res = val_res
         self.train_dataset: Optional[ConcatDataset] = None
         self.val_dataset: Optional[ConcatDataset] = None
-        self.aerial_train_dataset = aerial_train_dataset
-        self.air_ground_root = Path(air_ground_root) if air_ground_root else None
-        self.air_ground_npz_root = Path(air_ground_npz_root) if air_ground_npz_root else None
-        self.aerial_megadepth_root = Path(aerial_megadepth_root) if aerial_megadepth_root else None
-        self.aerial_megadepth_npz_path = Path(aerial_megadepth_npz_path) if aerial_megadepth_npz_path else None
 
     def setup(self, stage: Optional[str] = None) -> None:
         if stage not in (None, "fit", "validate"):
@@ -122,108 +110,10 @@ class CombinedDataModule(pl.LightningDataModule):
             ]
             return ConcatDataset(datasets)
         datasets = [build_split(mode) for mode in self._train_modes()]
-        if self.aerial_train_dataset == "air_ground":
-            self._append_air_ground_datasets(datasets, num_per_scene, min_overlap, max_overlap)
-        elif self.aerial_train_dataset == "aerial_megadepth":
-            self._append_aerial_megadepth_datasets(datasets, num_per_scene, min_overlap, max_overlap)
-        elif self.aerial_train_dataset != "none":
-            raise ValueError(
-                "Unknown aerial_train_dataset "
-                f"'{self.aerial_train_dataset}'. Expected air_ground, aerial_megadepth, or none."
-            )
-
         return ConcatDataset(datasets)
-
-    def _append_air_ground_datasets(
-        self,
-        datasets: list[ConcatDataset],
-        num_per_scene: int,
-        min_overlap: float,
-        max_overlap: float,
-    ) -> None:
-        if not (self.air_ground_root and self.air_ground_npz_root):
-            return
-
-        air_ground_npz_paths = sorted(glob.glob(str(self.air_ground_npz_root / '*.npz')))
-        if not air_ground_npz_paths:
-            return
-
-        def build_ag_split(mode: str) -> ConcatDataset:
-            ag_datasets = [
-                AirGroundDataset(
-                    root=self.air_ground_root,
-                    npz_path=path,
-                    num_per_scene=int(num_per_scene * 3),  # AirGround has fewer scenes, so sample more per scene.
-                    image_size=self.training_res,
-                    min_overlap_score=min_overlap,
-                    max_overlap_score=max_overlap,
-                    gray=False,
-                    crop_or_scale=mode,
-                    train=True,
-                )
-                for path in air_ground_npz_paths
-            ]
-            return ConcatDataset(ag_datasets)
-
-        datasets.extend(build_ag_split(mode) for mode in self._train_modes())
-
-    def _append_aerial_megadepth_datasets(
-        self,
-        datasets: list[ConcatDataset],
-        num_per_scene: int,
-        min_overlap: float,
-        max_overlap: float,
-    ) -> None:
-        if self.aerial_megadepth_root is None or self.aerial_megadepth_npz_path is None:
-            raise ValueError(
-                "aerial_train_dataset='aerial_megadepth' requires "
-                "aerial_megadepth_root and aerial_megadepth_npz_path."
-            )
-
-        npz_paths = self._resolve_aerial_megadepth_npz_paths()
-        if not npz_paths:
-            raise FileNotFoundError(f"No AerialMegaDepth index files found at {self.aerial_megadepth_npz_path}")
-
-        def build_aerial_md_split(mode: str) -> ConcatDataset:
-            aerial_md_datasets = [
-                AerialMegaDepthDataset(
-                    root=self.aerial_megadepth_root,
-                    npz_path=path,
-                    num_per_scene=num_per_scene,
-                    image_size=self.training_res,
-                    min_overlap_score=min_overlap,
-                    max_overlap_score=max_overlap,
-                    gray=False,
-                    crop_or_scale=mode,
-                    train=True,
-                )
-                for path in npz_paths
-            ]
-            return ConcatDataset(aerial_md_datasets)
-
-        datasets.extend(build_aerial_md_split(mode) for mode in self._train_modes())
 
     def _train_modes(self) -> tuple[str, ...]:
         return ("scale",) if self.no_crop else ("crop", "scale")
-
-    def _resolve_aerial_megadepth_npz_paths(self) -> list[str]:
-        assert self.aerial_megadepth_root is not None
-        assert self.aerial_megadepth_npz_path is not None
-
-        npz_path = self.aerial_megadepth_npz_path
-        if not npz_path.is_absolute() and not npz_path.exists():
-            candidate = self.aerial_megadepth_root / npz_path
-            if candidate.exists():
-                npz_path = candidate
-
-        if npz_path.is_dir():
-            train_npz_paths = sorted(glob.glob(str(npz_path / '*train*.npz')))
-            if train_npz_paths:
-                return train_npz_paths
-            return sorted(glob.glob(str(npz_path / '*.npz')))
-        if npz_path.exists():
-            return [str(npz_path)]
-        raise FileNotFoundError(f"AerialMegaDepth index path not found: {npz_path}")
 
     def _load_train_npz_paths(self, indices_root: Path) -> list[str]:
         train_list_path = self.megadepth_root / 'megadepth_indices' / 'trainvaltest_list' / 'train_list.txt'
